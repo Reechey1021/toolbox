@@ -2,14 +2,14 @@
 // Setting up camera scoring, over the whole screen: asks for the camera, shows
 // where it thinks the board is, and lets you confirm, fine-tune or start again.
 //
-//   aim     live picture. If the board is about where it was last time, it's found by itself
-//   tap     a still: tap four points, roughly
+//   aim     live picture, looking for the board by itself: where it was last time, then anywhere
+//   tap     a still: tap four points, roughly (only if it can't find the board, or gets it wrong)
 //   check   the lines over the live picture, following the board until you confirm
 //   tune    one point at a time, much bigger, moving slower than your finger
 
 import { h, replaceChildren } from "../../ui/dom.js";
 import { openSheet } from "../../ui/components.js";
-import { calibrate, snap, matchScore, fitHomography, apply, cornerMm, TAPS } from "../../engine/vision.js";
+import { calibrate, snap, findBoard, matchScore, fitHomography, apply, cornerMm, TAPS } from "../../engine/vision.js";
 import { openCamera, cameraStream, takeStill, pictureSize, pixels, lastTaps, fitBoard } from "../../services/dartcam.js";
 
 const ZOOM = 9; // fine-tuning: how much bigger than the whole picture
@@ -24,12 +24,14 @@ export function openCameraSetup() {
   const stage = h("div", { class: "camsetup__stage" }, video, view);
   const statusEl = h("p", { class: "camsetup__status", role: "status", "aria-live": "polite" });
   const actionsEl = h("div", { class: "camsetup__actions" });
+  const byHand = h("button", { type: "button", class: "btn btn--ghost camsetup__byhand", hidden: true, onclick: () => ((step = ""), tap()) }, "Tap the corners instead");
   const ctx = view.getContext("2d");
 
   let step = "start";
   let taps = []; // full picture, px
   let still = null; // canvas
-  let seeking = true; // look for the board by itself while aiming
+  let fresh = false; // starting over: don't begin from where it was last time
+  let aimedAt = 0;
   let fixed = null; // a board that only fits by hand: nothing to follow live
   let shown = null; // { cal, scale } the lines on screen
   let lostAt = 0, snapAt = 0, loop = 0;
@@ -38,7 +40,7 @@ export function openCameraSetup() {
   let confirmBtn = null;
   let closed = false;
 
-  const sheet = openSheet({ title: "Camera scoring", className: "sheet--camera", focus: false, body: [stage, statusEl, actionsEl] });
+  const sheet = openSheet({ title: "Camera scoring", className: "sheet--camera", focus: false, body: [stage, statusEl, actionsEl, byHand] });
   const done = sheet.closed.then((board) => {
     closed = true;
     clearTimeout(loop);
@@ -52,6 +54,7 @@ export function openCameraSetup() {
     statusEl.dataset.tone = tone;
   };
   function actions(...list) {
+    byHand.hidden = step !== "check" && step !== "aim";
     replaceChildren(
       actionsEl,
       list.map(([label, fn, tone = "quiet"]) => h("button", { type: "button", class: ["btn", `btn--${tone}`], onclick: fn }, label))
@@ -186,12 +189,24 @@ export function openCameraSetup() {
     return { cal: c, taps: corners(c).map((p) => p.map((v) => v / HALF)) };
   }
 
+  // Look for a board anywhere in the picture, with nothing to go on.
+  function seek() {
+    const scale = 480 / Math.max(...pictureSize());
+    const r = findBoard(pixels(takeStill(scale)));
+    if (!r) return null;
+    snapAt = 0;
+    return find(r.taps.map((p) => p.map((v) => v / scale)));
+  }
+
   function follow() {
     clearTimeout(loop);
     if (closed) return;
-    const old = step === "aim" && seeking ? lastTaps() : step === "check" && !fixed ? taps : null;
-    if (old && !document.hidden) {
-      const f = find(old);
+    const looking = step === "aim" || (step === "check" && !fixed);
+    if (looking && !document.hidden) {
+      const near = step === "check" ? taps : fresh ? null : lastTaps();
+      let f = near && find(near);
+      if (!f && (step === "aim" || (lostAt && performance.now() - lostAt > 500))) f = seek();
+      if (closed) return;
       if (f) {
         taps = f.taps;
         shown = { cal: f.cal, scale: 1 / HALF };
@@ -208,7 +223,8 @@ export function openCameraSetup() {
         }
       }
     }
-    loop = setTimeout(follow, 220);
+    if (step === "aim" && performance.now() - aimedAt > 6000) status("I can't find the board yet. Get the whole of it in view, with its light on. Or tap the corners instead.", "warn");
+    loop = setTimeout(follow, 160);
   }
 
   // ---------------------------------------------------------------- steps
@@ -228,22 +244,21 @@ export function openCameraSetup() {
     if (closed) return;
     video.srcObject = cameraStream();
     video.play().catch(() => {});
-    aim(true);
+    aim();
   }
 
-  function aim(byItself) {
+  function aim(startOver = false) {
     step = "aim";
-    seeking = byItself;
+    fresh = startOver;
+    aimedAt = performance.now();
+    lostAt = 0;
     taps = [];
     still = fixed = shown = null;
     redraw();
-    status(
-      byItself && lastTaps()
-        ? "Looking for your board. Put the phone where it'll stay, or take the picture to set it up by hand."
-        : "Put the phone where it'll stay, with the whole board in view and some space to its right for the flights. Then take the picture."
-    );
-    actions(["Cancel", () => sheet.close(null)], ["Take the picture", tap, "primary"]);
-    follow();
+    status("Looking for your board. Put the phone where it'll stay, with the whole board in view and some space beside it for the flights.");
+    actions(["Cancel", () => sheet.close(null)]);
+    clearTimeout(loop);
+    loop = setTimeout(follow, 60);
   }
 
   function tap() {
@@ -260,7 +275,7 @@ export function openCameraSetup() {
     }
     const [a, b] = TAPS[taps.length].between;
     status(`${taps.length + 1} of 4. Tap where ${a} and ${b} meet, on the outside edge of the double ring. Roughly is fine, it snaps to the wires.`);
-    actions(["New picture", () => aim(false)], ...(taps.length ? [["Undo last point", () => (taps.pop(), tap())]] : []));
+    actions(["Find it for me", () => aim(true)], ["New picture", () => ((step = ""), tap())], ...(taps.length ? [["Undo", () => (taps.pop(), tap())]] : []));
   }
 
   // Points chosen by hand: does the board fit them?
@@ -268,7 +283,7 @@ export function openCameraSetup() {
     const b = fitBoard(still, taps);
     if (!b) {
       status("Those points don't make a board. Try again, in order.", "bad");
-      actions(["New picture", () => aim(false)], ["Tap again", () => ((taps = []), tap()), "primary"]);
+      actions(["Find it for me", () => aim(true)], ["Tap again", () => ((taps = []), tap()), "primary"]);
       return;
     }
     taps = b.taps;
@@ -281,7 +296,7 @@ export function openCameraSetup() {
   function check() {
     step = "check";
     lostAt = 0;
-    confirmBtn = actions(["Recalibrate", () => aim(false)], ["Fine-tune", tune], ["Confirm", confirm, "primary"]);
+    confirmBtn = actions(["Recalibrate", () => aim(true)], ["Fine-tune", tune], ["Confirm", confirm, "primary"]);
     ready(true);
     redraw();
     if (!fixed) follow();

@@ -25,7 +25,7 @@ import { nemesisThought } from "../js/engine/nemesis/thoughts.js";
 import { rivalry } from "../js/engine/nemesis/rivalry.js";
 import { createArcade, replayArcade, arcadeTurn, previewDarts } from "../js/engine/arcade/core.js";
 import { MODES } from "../js/engine/arcade/modes.js";
-import { SECTORS, cornerMm, fitHomography, apply as mapPoint, scoreAt } from "../js/engine/vision.js";
+import { SECTORS, TAPS, cornerMm, fitHomography, invert, apply as mapPoint, scoreAt, findBoard } from "../js/engine/vision.js";
 import { rewritePlayerId, planSync, mergeProfile, pairId, makeFriendCode, normaliseCode, statsSummary, CODE_CHARS, involves, visibleTo } from "../js/engine/records.js";
 
 const tests = [];
@@ -74,6 +74,36 @@ test("camera: a spot on the board scores what it should", () => {
   const code = (x, y) => dartCode(scoreAt(cal, [x, y]).dart);
   eq([code(0, 0), code(10, 0), code(0, -100), code(0, -165), code(0, -130), code(100, 0), code(-100, 0), code(0, 165), code(0, -180)], ["DB", "SB", "T20", "D20", "S20", "T6", "T11", "D3", "M"]);
   ok(scoreAt(cal, [0, -94]).wire < 1.5, "close to the treble wire");
+});
+
+// A plain drawing of a board as a camera to its left would see it.
+function drawnBoard(w = 360, h = 480) {
+  const at = ([x, y]) => [(175 + 0.62 * x) / (1 - 0.0006 * x), (230 + 0.03 * x + 0.8 * y) / (1 - 0.0006 * x)];
+  const H = fitHomography([0, 5, 10, 15].map((i) => cornerMm(i)), [0, 5, 10, 15].map((i) => at(cornerMm(i))));
+  const back = invert(H);
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const [X, Y] = mapPoint(back, [x, y]);
+      const r = Math.hypot(X, Y), i = Math.floor((((Math.atan2(X, -Y) * 180) / Math.PI + 369) % 360) / 18) % 20;
+      const ring = (r > 97 && r < 106) || (r > 160 && r < 170);
+      const c = r > 225 ? [150, 120, 90] : r > 170 ? [20, 20, 24] : r < 6.4 ? [215, 40, 30] : r < 16 ? [30, 150, 60] : ring ? (i % 2 ? [30, 150, 60] : [215, 40, 30]) : i % 2 ? [235, 228, 210] : [24, 24, 28];
+      data.set([...c, 255], (y * w + x) * 4);
+    }
+  }
+  return { img: { data, width: w, height: h }, corners: TAPS.map((t) => mapPoint(H, cornerMm(t.corner))) };
+}
+
+test("camera: finds a board in a picture with nothing to go on", () => {
+  const { img, corners } = drawnBoard();
+  const found = findBoard(img);
+  ok(found, "found it");
+  found.taps.forEach((p, i) => near(Math.hypot(p[0] - corners[i][0], p[1] - corners[i][1]), 0, 6, `corner ${i}`));
+});
+
+test("camera: doesn't find a board in a plain wall", () => {
+  const img = { data: new Uint8ClampedArray(360 * 480 * 4).map((_, i) => [150, 120, 90, 255][i % 4]), width: 360, height: 480 };
+  eq(findBoard(img), null);
 });
 
 // ---------------------------------------------------------------- rules

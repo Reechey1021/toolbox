@@ -7,6 +7,10 @@
 // runs engine/watcher.js) to work out what happened. Watching never stops for
 // the measuring, so quick darts aren't lost.
 //
+// It doesn't wait for everything to be still. While you walk up or reach in it
+// keeps sending pictures, along with a mask of what's moving, so your last dart
+// and the empty board are noticed straight away.
+//
 // It knows nothing about matches. The game's side is screens/game/cameraScorer.js.
 
 import { calibrate, region, apply, cornerMm, TAPS } from "../engine/vision.js";
@@ -14,10 +18,11 @@ import { createWatcher } from "../engine/watcher.js";
 
 const SAVED = "reech-darts-camera-v1"; // where the board was last time
 const WORK = 1200; // long side of the picture used for finding darts
-const LOOK_MS = 45; // how often to look for movement
-const SETTLE_MS = 170; // still for this long before measuring
-const RUSH_MS = 900; // not settled after this: measure anyway, but only trust clear answers
-const AGAIN_MS = 450; // wait before a second look at something it couldn't read
+const LOOK_MS = 40; // how often to look for movement
+const SETTLE_MS = 90; // nothing moving for this long: judge everything
+const PROBE_MS = 90; // while things move: at least this long between pictures
+const AGAIN_MS = 260; // wait before a second look at something it couldn't read
+const SHADE = 14; // a pixel changed by more than this has changed
 const BLOCKED_MS = 1500; // carry on after a big change has sat still this long
 const STALL_MS = 2500; // no new picture for this long: the camera has stopped
 const MAX_SHOTS = 30;
@@ -190,7 +195,7 @@ function send(type, extra = {}, note = {}) {
   const id = nextId++;
   const picture = cut(video, board.crop);
   const { data, width, height } = pixels(picture);
-  waiting.set(id, { type, epoch, shot: photo(picture), ...note });
+  waiting.set(id, { type, epoch, picture, ...note });
   handler({ type, id, img: { data, width, height }, ...extra });
 }
 
@@ -199,7 +204,12 @@ function send(type, extra = {}, note = {}) {
 const small = canvas(1, 1);
 let inside = null; // which pixels of the small picture matter
 let timer = 0, paused = false, arming = false;
-let was = [], seen = null, stillSince = 0, changedAt = 0, rushedAt = 0;
+let was = []; // the last few looks
+let seen = null; // what the board looked like when it was last judged
+let bare = null; // what it looked like with no darts
+let stillSince = 0, changedAt = 0, probedAt = 0;
+let trail = null; // for each pixel, looks left before movement there is forgotten
+let leaving = false; // the last visit was cleared with someone still in the picture
 let retry = null; // { at, g, waited, again }: look again at this time, unless the picture changes first
 let epoch = 0; // answers from before the last arm() are ignored
 let misses = 0;
@@ -221,7 +231,8 @@ export function watchBoard(b, handlers, isHeld = () => false) {
     for (let x = 0; x < small.width; x++) {
       const cx = Math.min(cal.width - 1, Math.round(((x + 0.5) / small.width) * cal.width));
       const cy = Math.min(cal.height - 1, Math.round(((y + 0.5) / small.height) * cal.height));
-      inside[y * small.width + x] = area[cy * cal.width + cx];
+      const edge = !x || !y || x === small.width - 1 || y === small.height - 1;
+      inside[y * small.width + x] = edge ? 0 : area[cy * cal.width + cx];
     }
   }
   engine();
@@ -241,11 +252,13 @@ export function arm() {
   epoch++;
   paused = false;
   arming = true;
-  changedAt = rushedAt = 0;
+  changedAt = probedAt = 0;
   retry = null;
   misses = 0;
-  seen = look();
+  leaving = false;
+  seen = bare = look();
   was = [seen, seen, seen];
+  trail = new Uint8Array(seen.g.length);
   stillSince = performance.now();
 }
 
@@ -261,25 +274,84 @@ export function forgetDart(id) {
   handler?.({ type: "forget", dart: id });
 }
 
+// A tiny picture, with the lightest and darkest value around each pixel. A
+// trembling phone only shifts edges by a pixel, so comparing against that range
+// sees nothing, while a dart still stands out.
 function look() {
   const c = ctxOf(small), { x, y, w, h } = board.crop;
-  c.drawImage(video, x, y, w, h, 0, 0, small.width, small.height);
-  const p = c.getImageData(0, 0, small.width, small.height).data;
-  const g = new Float32Array(p.length / 4);
+  const W = small.width, H = small.height;
+  c.drawImage(video, x, y, w, h, 0, 0, W, H);
+  const p = c.getImageData(0, 0, W, H).data;
+  const g = new Float32Array(W * H);
   let sum = 0, n = 0;
   for (let i = 0; i < g.length; i++) {
-    if (!inside[i]) continue;
-    sum += g[i] = p[i * 4] * 0.3 + p[i * 4 + 1] * 0.59 + p[i * 4 + 2] * 0.11;
-    n++;
+    g[i] = p[i * 4] * 0.3 + p[i * 4 + 1] * 0.59 + p[i * 4 + 2] * 0.11;
+    if (inside[i]) (sum += g[i]), n++;
   }
   const k = 110 / Math.max(1, sum / n); // ignore overall brightness
   for (let i = 0; i < g.length; i++) g[i] *= k;
-  return g;
+  const lo = new Float32Array(g.length), hi = new Float32Array(g.length);
+  for (let yy = 1; yy < H - 1; yy++) {
+    for (let xx = 1, i = yy * W + 1; xx < W - 1; xx++, i++) {
+      if (!inside[i]) continue;
+      let a = g[i], b = a;
+      for (let dy = -W; dy <= W; dy += W) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const v = g[i + dy + dx];
+          if (v < a) a = v;
+          else if (v > b) b = v;
+        }
+      }
+      lo[i] = a;
+      hi[i] = b;
+    }
+  }
+  return { g, lo, hi };
 }
-function moved(a, b, by) {
+
+// Pixels of a that b doesn't account for. each(i) is called for every one.
+function changed(a, b, by = SHADE, each = null) {
   let n = 0;
-  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > by) n++;
+  for (let i = 0; i < a.g.length; i++) {
+    if (!inside[i]) continue;
+    const v = a.g[i];
+    if (v > b.hi[i] + by || v < b.lo[i] - by) {
+      n++;
+      each?.(i);
+    }
+  }
   return n;
+}
+
+// Where the picture changed, from 0 to 1 each way, with room for the rest of a
+// dart. Leaves out what's moving, if that's given.
+function changedArea(g, moving = null) {
+  const W = small.width, H = small.height;
+  let x0 = W, y0 = H, x1 = 0, y1 = 0;
+  changed(g, seen, SHADE, (i) => {
+    if (moving?.data[i]) return;
+    const x = i % W, y = (i / W) | 0;
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  });
+  if (x1 < x0) return null;
+  const m = 24;
+  return [(x0 - m) / W, (y0 - m) / H, (x1 + m) / W, (y1 + m) / H];
+}
+
+// Where things have moved lately, with a margin, for the worker to leave out.
+function movingMask() {
+  const W = small.width, H = small.height;
+  const m = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (!trail[y * W + x]) continue;
+      for (let yy = Math.max(0, y - 2); yy <= Math.min(H - 1, y + 2); yy++) m.fill(1, yy * W + Math.max(0, x - 2), yy * W + Math.min(W, x + 3));
+    }
+  }
+  return { data: m, w: W, h: H };
 }
 
 // Phones stop the camera when you lock them or take a call. Bring it back.
@@ -296,7 +368,7 @@ async function revive() {
     // Carry on comparing with the picture from before it stopped, so darts already
     // in the board still count.
     if (board && arming) arm();
-    else if (board && !paused) (was = Array(3).fill(look())), (stillSince = performance.now());
+    else if (board && !paused) (was = Array(3).fill(look())), trail.fill(0), (stillSince = performance.now());
     on.carryon?.();
   } catch (err) {
     on.error?.(err.message);
@@ -314,38 +386,44 @@ function tick() {
   if (paused || held() || video.readyState < 2) return;
 
   const g = look();
-  if (moved(g, was[0], 14) > 4) stillSince = now;
+  for (let i = 0; i < trail.length; i++) if (trail[i]) trail[i]--;
+  if (changed(g, was[0], SHADE, (i) => (trail[i] = 5)) > 4) stillSince = now;
   was = [was[1], was[2], g];
   const still = now - stillSince >= SETTLE_MS;
 
   if (arming) {
     if (!still || now - stillSince < 300) return;
     arming = false;
-    seen = g;
+    seen = bare = g;
     return send("clear");
   }
-  if (moved(g, seen, 13) < 6) {
+  if (changed(g, seen) < 6) {
     changedAt = 0;
     retry = null;
+    if (leaving && still) {
+      leaving = false; // the board's clear and so is the view
+      handler({ type: "calm" });
+    }
     return;
   }
   changedAt = changedAt || now;
-  if (waiting.size > 2) return; // it's catching up; this change will still be here
 
   if (still) {
-    if (retry && moved(g, retry.g, 13) >= 6) retry = null; // it changed: that's a fresh look
+    if (waiting.size > 1) return; // it's catching up; this change will still be here
+    if (retry && changed(g, retry.g) >= 6) retry = null; // it changed: that's a fresh look
     if (retry && now < retry.at) return;
-    const extra = { at: now, waited: Boolean(retry?.waited), again: Boolean(retry?.again) };
+    const extra = { at: now, waited: Boolean(retry?.waited), again: Boolean(retry?.again), focus: changedArea(g) };
     const note = { changedAt, before: seen, g };
     retry = null;
     seen = g;
     return send("look", extra, note);
   }
-  // Something keeps moving (you, a curtain, the light). Don't wait forever.
-  if (now - changedAt > RUSH_MS && now - rushedAt > 500) {
-    rushedAt = now;
-    send("look", { at: now, rushed: true }, { changedAt, g, rushed: true });
-  }
+  // You're walking up or reaching in, or the light's changing. Keep looking, one
+  // picture at a time, as fast as they can be judged.
+  if (waiting.size || now - probedAt < PROBE_MS) return;
+  probedAt = now;
+  const moving = movingMask();
+  send("look", { at: now, moving, focus: changedArea(g, moving) }, { changedAt, before: seen, g, moving });
 }
 
 const toFull = ([x, y]) => [x / board.crop.k + board.crop.x, y / board.crop.k + board.crop.y];
@@ -363,11 +441,15 @@ function heard(m) {
     board.cal = { ...board.cal, ...m.cal };
     board.taps = TAPS.map((t) => toFull(apply(m.cal.H, cornerMm(t.corner))));
   }
-  const info = { moved: m.moved, found: m.found, grew: m.grew, left: m.left, took: Math.round(m.took), rushed: ask.rushed || undefined, delay: ask.changedAt ? Math.round(performance.now() - ask.changedAt) : undefined };
-  const keep = (kind, more = {}) => keepShot(kind, ask.shot, { ...info, ...more });
+  const info = { moved: m.moved, found: m.found, grew: m.grew, left: m.left, took: Math.round(m.took), while: ask.moving ? "moving" : undefined, delay: ask.changedAt ? Math.round(performance.now() - ask.changedAt) : undefined };
+  // Only pictures worth keeping are squashed and kept.
+  let shot = null;
+  const keep = (kind, more = {}) => keepShot(kind, (shot ??= photo(ask.picture)), { ...info, ...more });
+  const drop = () => shot || (ask.picture.width = ask.picture.height = 0);
+  queueMicrotask(drop);
   // Not dealt with yet: go back to comparing with the picture before it.
   const later = (ms, more) => {
-    if (ask.rushed) return;
+    if (ask.moving) return;
     seen = ask.before;
     retry = { at: performance.now() + ms, g: ask.g, ...more };
   };
@@ -375,6 +457,7 @@ function heard(m) {
   switch (m.kind) {
     case "clear":
       misses = 0;
+      bare = seen;
       keep("empty");
       remember(board.taps);
       return on.ready?.();
@@ -396,16 +479,24 @@ function heard(m) {
       misses = 0;
       return on.carryon?.();
     case "pulling":
-      changedAt = 0;
-      later(600, { again: true }); // keep checking until they're all out
+      later(300, { again: true }); // keep checking until they're all out
       return on.pulling?.();
     case "cleared":
       misses = 0;
       keep("cleared");
+      // From here on, compare with the empty board as it was: you may still be in
+      // this picture.
+      seen = bare;
+      leaving = true;
+      retry = null;
       return on.cleared?.();
     case "darts":
       misses = 0;
-      if (ask.rushed) seen = ask.g;
+      if (ask.moving) {
+        // The board as it was, plus the parts that are new and standing still.
+        const part = (k) => ask.g[k].map((v, i) => (ask.moving.data[i] ? seen[k][i] : v));
+        seen = { g: part("g"), lo: part("lo"), hi: part("hi") };
+      }
       changedAt = 0;
       return on.darts?.({ fresh: m.fresh, unread: m.unread, keep });
   }

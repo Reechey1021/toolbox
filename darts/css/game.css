@@ -1828,3 +1828,9 @@ button.entry__display:disabled {
 .camsetup__actions .btn {
   padding-inline: var(--s2);
 }
+
+.camsetup__byhand {
+  align-self: center;
+  min-height: 40px;
+  margin-top: var(--s1);
+}

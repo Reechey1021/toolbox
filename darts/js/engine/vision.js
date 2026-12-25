@@ -21,6 +21,7 @@ export const TAPS = [
 ];
 
 const OUTER = 170;
+const BARREL_MM = 4.8; // thinner than this along its middle isn't a dart (real ones measure 6.5 and up)
 const RINGS = { trebleIn: 99, trebleOut: 107, doubleIn: 162, doubleOut: 170 };
 const rad = (d) => (d * Math.PI) / 180;
 const polar = (r, deg) => [r * Math.sin(rad(deg)), -r * Math.cos(rad(deg))];
@@ -477,10 +478,12 @@ function lighting(ref, cur, [bx0, by0, bx1, by1]) {
 
 // What changed between two pictures: d is how much (0 to 255), shade marks
 // pixels that only got evenly darker or lighter, as a shadow does.
-function difference(ref, cur, cal, step = 1) {
-  const area = region(cal), box = cal.box;
+function difference(ref, cur, cal, step = 1, only = null) {
+  const area = region(cal), box = only || cal.box;
   const { width: w, height: h, data: a } = ref, b = cur.data;
-  const { grids, gw, gh } = lighting(ref, cur, box);
+  // The light is judged over a wider area than the box, so a dart can't sway it.
+  const wide = only ? [Math.max(cal.box[0], box[0] - 120), Math.max(cal.box[1], box[1] - 120), Math.min(cal.box[2], box[2] + 120), Math.min(cal.box[3], box[3] + 120)] : box;
+  const { grids, gw, gh } = lighting(ref, cur, wide);
   const d = new Uint8Array(w * h), shade = new Uint8Array(w * h);
   const gain = new Float32Array(6);
   const r = w * 4;
@@ -588,21 +591,35 @@ function bestLine(ev, w, h, cal, box, before) {
 // options.others: those darts' own readings, [{ tip, tail }].
 // options.usual:  how long these darts normally measure.
 // options.max:    how many darts there could be.
-export function findDarts(ref, cur, cal, { before = null, others = [], usual = 0, max = 3 } = {}) {
+// options.ignore: { data, w, h } a small mask of what's moving right now (an arm,
+//                 a shadow): nothing is read from there.
+// options.focus:  [x0, y0, x1, y1] from 0 to 1, the part of the picture that changed.
+export function findDarts(ref, cur, cal, { before = null, others = [], usual = 0, max = 3, ignore = null, focus = null } = {}) {
   const w = ref.width, h = ref.height;
   const area = region(cal);
-  const { d: raw, shade } = difference(ref, cur, cal);
-  const d = blur3(raw, w, h, cal.box);
+  // Only look where something changed, with plenty of room round it.
+  const near = focus && [Math.max(cal.box[0], Math.floor(focus[0] * w)), Math.max(cal.box[1], Math.floor(focus[1] * h)), Math.min(cal.box[2], Math.ceil(focus[2] * w)), Math.min(cal.box[3], Math.ceil(focus[3] * h))];
+  const box = near && near[2] - near[0] > 60 && near[3] - near[1] > 60 ? near : cal.box;
+  const { d: raw, shade } = difference(ref, cur, cal, 1, box === cal.box ? null : box);
+  const d = blur3(raw, w, h, box);
+  let hidden = before;
+  if (ignore) {
+    hidden = before ? before.slice() : new Uint8Array(w * h);
+    for (let y = box[1]; y <= box[3]; y++) {
+      const row = Math.min(ignore.h - 1, ((y * ignore.h) / h) | 0) * ignore.w;
+      for (let x = box[0], i = y * w + x; x <= box[2]; x++, i++) if (ignore.data[row + (((x * ignore.w) / w) | 0)]) (d[i] = 0), (hidden[i] = 1);
+    }
+  }
   const sample = [];
-  for (let i = 0; i < d.length; i += 53) if (area[i]) sample.push(d[i]);
-  const noise = clamp(median(sample), 1, 15);
+  for (let y = box[1]; y <= box[3]; y += 7) for (let x = box[0], i = y * w + x; x <= box[2]; x += 7, i += 7) if (area[i]) sample.push(d[i]);
+  const noise = clamp(median(sample) || 1, 1, 15);
   const limit = clamp(noise * 3 + 8, 14, 50);
 
   // How dart-like each pixel's change is, 0 to 1.
   const ev = new Float32Array(w * h);
   let changed = 0;
-  for (let y = cal.box[1]; y <= cal.box[3]; y++) {
-    for (let x = cal.box[0], i = y * w + x; x <= cal.box[2]; x++, i++) {
+  for (let y = box[1]; y <= box[3]; y++) {
+    for (let x = box[0], i = y * w + x; x <= box[2]; x++, i++) {
       if (d[i] <= limit * 0.6) continue;
       ev[i] = Math.min(1, (d[i] - limit * 0.6) / limit) * (shade[i] ? 0.45 : 1);
       if (d[i] > limit && !shade[i]) changed++;
@@ -612,13 +629,16 @@ export function findDarts(ref, cur, cal, { before = null, others = [], usual = 0
   const boardArea = Math.PI * (170 * px) ** 2;
   if (changed > boardArea * 0.3) return { kind: "big", share: changed / boardArea };
 
-  const work = { w, h, d, shade, ev, limit, noise, before: before ? before.slice() : new Uint8Array(w * h) };
+  const work = { w, h, within: box, d, shade, ev, limit, noise, before: ignore ? hidden : before ? before.slice() : new Uint8Array(w * h) };
   const darts = [];
   let left = changed;
-  while (darts.length < max && left > 60 * px2) {
+  for (let tries = 0; tries < max + 4 && darts.length < max && left > 60 * px2; tries++) {
     const hit = oneDart(work, cal, [...others, ...darts], usual);
     if (!hit) break;
     const taken = takeOut(work, hit, cal);
+    // Some wires happen to run the way darts stick out, and show up as a long thin
+    // line when the phone trembles. A barrel is much thicker than a wire.
+    if (hit.thick < BARREL_MM && hit.slim >= 18) continue;
     // What's left of a flight or a shadow isn't a second dart.
     if (hit.slim < 18 || taken < (darts.length ? 200 : 60) * px2 || (darts.length && (hit.slim < 32 || hit.length < 75))) break;
     // A stub that barely shows is an edge or a reflection.
@@ -630,7 +650,7 @@ export function findDarts(ref, cur, cal, { before = null, others = [], usual = 0
   // Darts explain most of what changed; light and shadows don't. In bad light
   // there's a lot of other change, so then it has to be dart-shaped end to end.
   if (1 - left / changed < 0.42) {
-    const real = darts.filter((q) => q.slim >= 62 && q.length > 115 && q.length < 215 && (!usual || Math.abs(q.length - usual) < 35));
+    const real = darts.filter((q) => q.slim >= 62 && q.bold > Math.max(limit * 1.5, (cur.white || 235) * 0.13) && q.length > 115 && q.length < 200 && (!usual || Math.abs(q.length - usual) < 35));
     darts.splice(0, darts.length, ...real);
   }
   if (!darts.length) return { kind: "none", area: changed, left: left / px2 };
@@ -670,11 +690,11 @@ function takeOut({ w, h, d, shade, ev, limit, before }, hit, cal) {
 }
 
 // The clearest dart in what changed, or null.
-function oneDart({ w, h, d, shade, ev, limit, noise, before }, cal, others, usual) {
+function oneDart({ w, h, within, d, shade, ev, limit, noise, before }, cal, others, usual) {
   const px = cal.pxPerMm;
   const box = [w, h, 0, 0];
-  for (let y = cal.box[1]; y <= cal.box[3]; y++) {
-    for (let x = cal.box[0], i = y * w + x; x <= cal.box[2]; x++, i++) {
+  for (let y = within[1]; y <= within[3]; y++) {
+    for (let x = within[0], i = y * w + x; x <= within[2]; x++, i++) {
       if (d[i] <= limit || shade[i]) continue;
       if (x < box[0]) box[0] = x;
       if (y < box[1]) box[1] = y;
@@ -798,6 +818,7 @@ function oneDart({ w, h, d, shade, ev, limit, noise, before }, cal, others, usua
   const mm1 = at.full / 165;
   let slim = 0;
   const strength = []; // how strong the change is along the middle
+  const girth = []; // and how wide
   for (let s = tipS + 4 * mm1; s < tipS + 95 * mm1; s += 1) {
     let on = 0, top = 0;
     for (let c = -9 * px; c <= 9 * px; c++) {
@@ -805,10 +826,12 @@ function oneDart({ w, h, d, shade, ev, limit, noise, before }, cal, others, usua
       if (x >= 0 && y >= 0 && x < w && y < h && d[y * w + x] > limit) on++;
       if (Math.abs(c) <= 2 * px && x >= 0 && y >= 0 && x < w && y < h) top = Math.max(top, d[y * w + x]);
     }
-    if (on > 0 && on < 11 * px) slim++, strength.push(top);
+    if (on > 0 && on < 11 * px) slim++, strength.push(top), girth.push(on / px);
   }
   slim /= mm1;
   const bold = strength.length ? median(strength) : 0;
+  girth.sort((a, b) => a - b);
+  const thick = girth.length ? girth[(girth.length * 0.75) | 0] : 0; // mm: a barrel is 6 or more
 
   // Anything that makes the answer doubtful.
   const why = [];
@@ -820,7 +843,7 @@ function oneDart({ w, h, d, shade, ev, limit, noise, before }, cal, others, usua
   if (dart.seg === 0 && Math.hypot(...mm) < 190) why.push("just outside the doubles");
   if (worked) why.push("tip is hidden, so this is worked out from the dart's length");
   else if (covered) why.push("tip may be behind another dart");
-  return { tip, tail, mm, dart, wire, length, slim, bold, worked, sure: !why.length, why };
+  return { tip, tail, mm, dart, wire, length, slim, bold, thick, worked, sure: !why.length, why };
 }
 
 // Everything standing in the board now, compared with the empty board. Only
@@ -839,19 +862,243 @@ export function dartMask(empty, cur, cal) {
   return { mask: m, area };
 }
 
-// How much of a dart's slim part shows up in a mask, 0 to 1: is it still there?
-export function presence(mask, w, cal, { tip, tail }) {
+// How much of a dart's slim part is there to see, compared with the empty board,
+// 0 to 1. Only looks around the dart, so it's quick.
+export function presence(empty, cur, cal, { tip, tail }) {
+  const w = empty.width, h = empty.height;
   const L = Math.hypot(tail[0] - tip[0], tail[1] - tip[1]) || 1;
   const u = [(tail[0] - tip[0]) / L, (tail[1] - tip[1]) / L];
-  const h = mask.length / w, wide = Math.max(1, Math.round(1.6 * cal.pxPerMm));
+  const wide = Math.max(1, Math.round(1.6 * cal.pxPerMm));
+  region(cal);
+  const end = [tip[0] + u[0] * L * 0.62, tip[1] + u[1] * L * 0.62];
+  const box = [
+    clamp(Math.floor(Math.min(tip[0], end[0])) - wide - 2, cal.box[0], cal.box[2]),
+    clamp(Math.floor(Math.min(tip[1], end[1])) - wide - 2, cal.box[1], cal.box[3]),
+    clamp(Math.ceil(Math.max(tip[0], end[0])) + wide + 2, cal.box[0], cal.box[2]),
+    clamp(Math.ceil(Math.max(tip[1], end[1])) + wide + 2, cal.box[1], cal.box[3]),
+  ];
+  const { d } = difference(empty, cur, cal, 1, box);
   let on = 0, all = 0;
   for (let s = L * 0.12; s < L * 0.6; s += 1) {
     for (let c = -wide; c <= wide; c++) {
       const x = Math.round(tip[0] + u[0] * s - u[1] * c), y = Math.round(tip[1] + u[1] * s + u[0] * c);
       if (x < 0 || y < 0 || x >= w || y >= h) continue;
       all++;
-      if (mask[y * w + x]) on++;
+      if (d[y * w + x] > 24) on++;
     }
   }
   return all ? on / all : 0;
+}
+
+// Copy just the part of a picture around a dart onto another one.
+export function patch(onto, from, cal, { tip, tail }) {
+  const { width: w, height: h } = onto, px = cal.pxPerMm;
+  const data = new Uint8ClampedArray(onto.data);
+  const L = Math.hypot(tail[0] - tip[0], tail[1] - tip[1]) || 1;
+  const u = [(tail[0] - tip[0]) / L, (tail[1] - tip[1]) / L], reach = 36 * px;
+  const x0 = clamp(Math.floor(Math.min(tip[0], tail[0]) - reach), 0, w - 1), x1 = clamp(Math.ceil(Math.max(tip[0], tail[0]) + reach), 0, w - 1);
+  const y0 = clamp(Math.floor(Math.min(tip[1], tail[1]) - reach), 0, h - 1), y1 = clamp(Math.ceil(Math.max(tip[1], tail[1]) + reach), 0, h - 1);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const s = (x - tip[0]) * u[0] + (y - tip[1]) * u[1], c = Math.abs(-(x - tip[0]) * u[1] + (y - tip[1]) * u[0]);
+      if (s < -8 * px || s > L + 18 * px || c > (s < L * 0.6 ? 9 : 34) * px) continue;
+      const i = (y * w + x) * 4;
+      for (let k = 0; k < 3; k++) data[i + k] = from.data[i + k];
+    }
+  }
+  return { data, width: w, height: h };
+}
+
+// ---------------------------------------------------------------- finding the board from nothing
+
+// Look for a dartboard anywhere in the picture: the double ring is a big ellipse
+// of red and green with the bull inside it. Returns { taps, score } or null.
+// Works on a small picture (around 480 px on the long side).
+export function findBoard(img) {
+  const { width: w, height: h, data } = img;
+  // Red and green, whatever the light: colour first, brightness hardly at all.
+  const mask = new Uint8Array(w * h);
+  let count = 0;
+  for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
+    const r = data[j], g = data[j + 1], b = data[j + 2];
+    if (r > 45 && r > g * 1.7 && r > b * 1.45) (mask[i] = 1), count++;
+    else if (g > 34 && g > r * 1.3 && g > b * 1.1) (mask[i] = 2), count++;
+  }
+  if (count < w * h * 0.002) return null;
+  thin(mask, w, h, Math.round(Math.max(w, h) / 36));
+
+  // Where red and green mix is a board; a red jumper or a green wall isn't.
+  const C = 12, cw = Math.ceil(w / C), ch = Math.ceil(h / C);
+  const red = new Float32Array(cw * ch), green = new Float32Array(cw * ch);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const m = mask[y * w + x];
+    if (m) (m === 1 ? red : green)[((y / C) | 0) * cw + ((x / C) | 0)]++;
+  }
+  const starts = [];
+  for (const size of [0.2, 0.3, 0.42]) {
+    const R = Math.max(2, Math.round((Math.min(cw, ch) * size)));
+    let best = null;
+    for (let y = 0; y < ch; y += 1) for (let x = 0; x < cw; x += 1) {
+      let a = 0, b = 0, n = 0;
+      for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+        const X = x + dx, Y = y + dy;
+        if (dx * dx + dy * dy > R * R) continue;
+        n++;
+        if (X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
+        a += red[Y * cw + X];
+        b += green[Y * cw + X];
+      }
+      const s = Math.min(a, b) / Math.sqrt(n);
+      if (!best || s > best.s) best = { s, x: (x + 0.5) * C, y: (y + 0.5) * C, R: R * C };
+    }
+    if (best) starts.push(best);
+  }
+
+  let win = null;
+  for (const st of starts) {
+    // Middle of the coloured pixels around there, then rays out to the double ring.
+    let cx = st.x, cy = st.y;
+    for (let pass = 0; pass < 4; pass++) {
+      let sx = 0, sy = 0, n = 0;
+      for (let y = Math.max(0, (cy - st.R * 1.15) | 0); y < Math.min(h, cy + st.R * 1.15); y++) for (let x = Math.max(0, (cx - st.R * 1.15) | 0); x < Math.min(w, cx + st.R * 1.15); x++) if (mask[y * w + x] && Math.hypot(x - cx, y - cy) < st.R * 1.15) (sx += x), (sy += y), n++;
+      if (!n) break;
+      cx = sx / n;
+      cy = sy / n;
+    }
+    const pts = [];
+    for (let a = 0; a < 360; a += 3) {
+      const ux = Math.cos(rad(a)), uy = Math.sin(rad(a));
+      let run = 0;
+      for (let r = 8; r < Math.max(w, h); r += 0.5) {
+        const x = Math.round(cx + ux * r), y = Math.round(cy + uy * r);
+        if (x < 0 || y < 0 || x >= w || y >= h) break;
+        if (mask[y * w + x]) run++;
+        else {
+          if (run >= 3) pts.push([x - ux, y - uy, a]); // the outer edge of every coloured band
+          run = 0;
+        }
+      }
+    }
+    const e = ringEllipse(pts, w, h);
+    if (!e) continue;
+    const found = placeBoard(img, mask, e);
+    if (found && (!win || found.score > win.score)) win = found;
+    if (win && win.score > 0.9) break;
+  }
+  return win && win.score >= 0.8 ? win : null;
+}
+
+// Rings are thin: rub out big blocks of one colour (a painted wall, a jumper).
+function thin(mask, w, h, R) {
+  for (const colour of [1, 2]) {
+    const sum = new Int32Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) for (let x = 0, row = 0; x < w; x++) {
+      row += mask[y * w + x] === colour ? 1 : 0;
+      sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+    }
+    const solid = new Uint8Array(w * h);
+    const inBox = (x0, y0, x1, y1) => sum[y1 * (w + 1) + x1] - sum[y0 * (w + 1) + x1] - sum[y1 * (w + 1) + x0] + sum[y0 * (w + 1) + x0];
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
+      const x0 = Math.max(0, x - R), y0 = Math.max(0, y - R), x1 = Math.min(w, x + R + 1), y1 = Math.min(h, y + R + 1);
+      if (inBox(x0, y0, x1, y1) < (x1 - x0) * (y1 - y0) * 0.8) continue;
+      for (let yy = Math.max(0, y0 - 2); yy < Math.min(h, y1 + 2); yy++) solid.fill(1, yy * w + Math.max(0, x0 - 2), yy * w + Math.min(w, x1 + 2));
+    }
+    for (let i = 0; i < mask.length; i++) if (solid[i] && mask[i] === colour) mask[i] = 0;
+  }
+}
+
+// An ellipse through the most points, preferring the biggest: band edges also
+// come from the treble ring, the bull and the logos round the outside.
+function ringEllipse(pts, w, h) {
+  if (pts.length < 24) return null;
+  let seed = 12345;
+  const rnd = (n) => ((seed = (seed * 16807) % 2147483647), seed % n);
+  let best = null;
+  const near = Math.max(1.2, Math.max(w, h) / 320);
+  for (let t = 0; t < 900; t++) {
+    const five = Array.from({ length: 5 }, () => pts[rnd(pts.length)]);
+    const e = fitEllipse(five);
+    if (!e || e.a > Math.max(w, h) * 0.75 || e.b < Math.min(w, h) * 0.08 || e.a / e.b > 2.6) continue;
+    const seen = new Set();
+    for (const p of pts) if (Math.abs(e.off(p)) < near) seen.add(p[2]);
+    const s = seen.size * (1 + 0.35 * Math.min(1, e.b / (Math.min(w, h) * 0.3)));
+    if (!best || s > best.s) best = { s, e, n: seen.size };
+  }
+  if (!best || best.n < 40) return null;
+  const inl = pts.filter((p) => Math.abs(best.e.off(p)) < near * 1.3);
+  return fitEllipse(inl) || best.e;
+}
+
+// Least squares through 5 or more points: A x2 + B xy + C y2 + D x + E y = 1.
+function fitEllipse(pts) {
+  const n = pts.length;
+  let mx = 0, my = 0;
+  for (const p of pts) (mx += p[0]), (my += p[1]);
+  mx /= n;
+  my /= n;
+  let k = 0;
+  for (const p of pts) k += Math.hypot(p[0] - mx, p[1] - my);
+  k = k / n || 1;
+  const M = Array.from({ length: 5 }, () => new Array(5).fill(0)), v = new Array(5).fill(0);
+  for (const p of pts) {
+    const x = (p[0] - mx) / k, y = (p[1] - my) / k, r = [x * x, x * y, y * y, x, y];
+    for (let i = 0; i < 5; i++) {
+      v[i] += r[i];
+      for (let j = 0; j < 5; j++) M[i][j] += r[i] * r[j];
+    }
+  }
+  const s = solve(M, v);
+  if (!s) return null;
+  const [A, B, C, D, E] = s, det = 4 * A * C - B * B;
+  if (!(det > 1e-9)) return null;
+  const x0 = (B * E - 2 * C * D) / det, y0 = (B * D - 2 * A * E) / det;
+  const F = 1 + A * x0 * x0 + B * x0 * y0 + C * y0 * y0;
+  const th = 0.5 * Math.atan2(B, A - C), c = Math.cos(th), z = Math.sin(th);
+  const l1 = (A * c * c + B * c * z + C * z * z) / F, l2 = (A * z * z - B * c * z + C * c * c) / F;
+  if (!(l1 > 0 && l2 > 0)) return null;
+  const e = { cx: mx + x0 * k, cy: my + y0 * k, r1: k / Math.sqrt(l1), r2: k / Math.sqrt(l2), th };
+  e.a = Math.max(e.r1, e.r2);
+  e.b = Math.min(e.r1, e.r2);
+  // To the unit circle and back.
+  e.norm = ([x, y]) => [((x - e.cx) * c + (y - e.cy) * z) / e.r1, (-(x - e.cx) * z + (y - e.cy) * c) / e.r2];
+  e.H = [e.r1 * c, -e.r2 * z, e.cx, e.r1 * z, e.r2 * c, e.cy, 0, 0, 1];
+  e.off = (p) => (Math.hypot(...e.norm(p)) - 1) * Math.sqrt(e.r1 * e.r2);
+  return e;
+}
+
+// The double ring as an ellipse, plus where the bull is in it, pin the board
+// down except for how it's turned. Try the turns; the right one has the colours
+// in the right places and the 20 nearest the top.
+function placeBoard(img, mask, e) {
+  const { width: w, height: h } = img;
+  let bx = 0, by = 0, n = 0;
+  for (let y = Math.max(0, (e.cy - e.a) | 0); y < Math.min(h, e.cy + e.a); y++) for (let x = Math.max(0, (e.cx - e.a) | 0); x < Math.min(w, e.cx + e.a); x++) {
+    if (!mask[y * w + x]) continue;
+    const q = e.norm([x, y]);
+    if (Math.hypot(q[0], q[1]) < 0.3) (bx += q[0]), (by += q[1]), n++;
+  }
+  const bull = n > 6 ? [bx / n, by / n] : [0, 0];
+  const whites = [];
+  for (let a = 0; a < 360; a += 9) for (const r of [0.35, 0.45, 0.75, 0.85]) {
+    const p = apply(e.H, [r * Math.cos(rad(a)), r * Math.sin(rad(a))]).map(Math.round);
+    if (p[0] >= 0 && p[1] >= 0 && p[0] < w && p[1] < h) whites.push(Math.max(...[0, 1, 2].map((c) => img.data[(p[1] * w + p[0]) * 4 + c])));
+  }
+  whites.sort((x, y) => x - y);
+  img.white = clamp(whites[(whites.length * 0.8) | 0] || 235, 60, 255);
+  // Slides the circle's middle to the bull while keeping the circle a circle.
+  const q = Math.min(0.6, Math.hypot(...bull)), dir = Math.atan2(bull[1], bull[0]);
+  const g = 1 / Math.sqrt(1 - q * q), c = Math.cos(dir), z = Math.sin(dir);
+  const boost = mul(mul([c, -z, 0, z, c, 0, 0, 0, 1], [g, 0, g * q, 0, 1, 0, g * q, 0, g]), [c, z, 0, -z, c, 0, 0, 0, 1]);
+  const turns = [];
+  for (let t = 0; t < 360; t += 3) {
+    const ct = Math.cos(rad(t)) / OUTER, st = Math.sin(rad(t)) / OUTER;
+    const H = mul(mul(e.H, boost), [ct, -st, 0, st, ct, 0, 0, 0, 1]);
+    const top = apply(H, [0, -OUTER]), mid = apply(H, [0, 0]);
+    const lean = Math.abs((Math.atan2(top[0] - mid[0], mid[1] - top[1]) * 180) / Math.PI);
+    if (lean < 40) turns.push({ H, lean, s: matches(img, H) });
+  }
+  if (!turns.length) return null;
+  const best = Math.max(...turns.map((t) => t.s));
+  const upright = turns.filter((t) => t.s > best - 0.06).sort((p, r) => p.lean - r.lean)[0];
+  return snap(img, TAPS.map((t) => apply(upright.H, cornerMm(t.corner))));
 }

@@ -14,7 +14,10 @@ self.onmessage = ({ data: m }) => {
       watcher.setup(m.img, m.taps, m.lens);
       reply({ kind: "set" });
     } else if (m.type === "clear") reply(watcher.clear(m.img));
-    else if (m.type === "look") reply(watcher.look(m.img, m));
+    else if (m.type === "look") {
+      reply(watcher.look(m.img, m));
+      watcher.prepare();
+    } else if (m.type === "calm") watcher.calm();
     else if (m.type === "forget") watcher.forget(m.dart);
   } catch (err) {
     reply({ kind: "error", message: String(err?.stack || err) });

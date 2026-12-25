@@ -24,7 +24,6 @@ const SAVED = "reech-darts-camera-v1";
 const WORK = 1200; // long side of the picture used for finding darts
 const LOOK_MS = 45; // how often to look for movement
 const SETTLE_MS = 170; // still for this long before measuring
-const RUSH_MS = 900; // still not settled after this: measure anyway, but only trust clear answers
 const AGAIN_MS = 450; // wait before a second look at something it couldn't read
 const BLOCKED_MS = 1500; // carry on after a big change has sat still this long
 const MAX_SHOTS = 80;
@@ -541,11 +540,6 @@ function tick() {
     retry = null;
     seen = g;
     return send("look", extra, note);
-  }
-  // Something keeps moving (you, a curtain, the light). Don't wait forever.
-  if (now - changedAt > RUSH_MS && now - rushedAt > 500) {
-    rushedAt = now;
-    send("look", { at: now, rushed: true }, { changedAt, g, rushed: true });
   }
 }
 

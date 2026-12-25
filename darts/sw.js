@@ -6,7 +6,7 @@
 // The page tells the worker which files it loaded (see main.js), so there's no
 // file list to keep up to date here.
 
-const CACHE_VERSION = "v5.2.0";
+const CACHE_VERSION = "v5.3.0";
 const APP_CACHE = `darts-app-${CACHE_VERSION}`;
 const AUDIO_CACHE = "darts-audio-v1";
 
