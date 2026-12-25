@@ -1,0 +1,73 @@
+/* css/camera.css: the camera scoring test page (camera.html) */
+
+.cam {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: calc(env(safe-area-inset-top) + var(--s3)) var(--s4) calc(env(safe-area-inset-bottom) + var(--s5));
+  display: grid;
+  gap: var(--s3);
+}
+.cam [hidden] { display: none; }
+.cam__head { display: flex; align-items: center; gap: var(--s2); }
+.cam__head h1 { font-size: var(--fs-20); }
+.cam__tag {
+  font-size: var(--fs-12);
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.cam__stage {
+  position: relative;
+  border-radius: var(--r-card);
+  overflow: hidden;
+  background: var(--surface);
+  touch-action: none;
+}
+.cam[data-step="start"] .cam__stage { display: none; }
+.cam__stage video { display: block; width: 100%; height: auto; max-height: 62dvh; object-fit: contain; }
+#view { position: absolute; inset: 0; width: 100%; height: 100%; }
+#loupe {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 130px;
+  height: 130px;
+  border-radius: 50%;
+  border: 3px solid var(--varden);
+  pointer-events: none;
+}
+#loupe[data-side="right"] { left: auto; right: 10px; }
+.cam__status { font-size: var(--fs-17); font-weight: 600; min-height: 3em; }
+.cam__status[data-tone="bad"] { color: var(--bad); }
+.cam__status[data-tone="warn"] { color: var(--warn); }
+.cam__play { display: grid; grid-template-columns: 1fr auto; gap: var(--s3); align-items: center; }
+.cam__slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
+.cam__slot {
+  min-height: 64px;
+  border-radius: var(--r-key);
+  background: var(--surface-2);
+  font-size: var(--fs-24);
+  font-weight: 750;
+}
+.cam__slot.is-empty { background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); color: var(--ink-3); }
+.cam__slot.is-unsure { box-shadow: inset 0 0 0 2px var(--warn); color: var(--warn); }
+.cam__total { font-size: var(--fs-44); font-weight: 800; letter-spacing: var(--tight); min-width: 2.1ch; text-align: right; font-variant-numeric: tabular-nums; }
+.cam__actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: var(--s2); }
+.cam__actions .btn { padding-inline: var(--s2); }
+.cam__note { font-size: var(--fs-13); color: var(--ink-2); }
+.cam__picker {
+  width: min(94vw, 480px);
+  border: 0;
+  border-radius: var(--r-slab);
+  padding: var(--s4);
+  background: var(--surface);
+  color: var(--ink);
+}
+.cam__picker::backdrop { background: rgba(0, 0, 0, 0.6); }
+.cam__mults, .cam__nums, .cam__extras { display: grid; gap: var(--s2); }
+.cam__mults, .cam__extras { grid-template-columns: repeat(3, 1fr); }
+.cam__nums { grid-template-columns: repeat(5, 1fr); margin: var(--s3) 0; }
+.cam__picker button { min-height: 50px; border-radius: var(--r-key); background: var(--surface-2); font-weight: 700; font-size: var(--fs-17); }
+.cam__picker button[aria-pressed="true"] { background: var(--varden); color: var(--obsidian); }

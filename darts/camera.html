@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Camera scoring test - Reech Darts</title>
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#0e2632" />
+    <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./css/tokens.css" />
+    <link rel="stylesheet" href="./css/base.css" />
+    <link rel="stylesheet" href="./css/components.css" />
+    <link rel="stylesheet" href="./css/camera.css" />
+  </head>
+  <body>
+    <main class="cam" id="cam" data-step="start">
+      <header class="cam__head">
+        <h1>Camera scoring</h1>
+        <span class="cam__tag">Test</span>
+      </header>
+
+      <div class="cam__stage" id="stage">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="view"></canvas>
+        <canvas id="loupe" width="260" height="260" hidden></canvas>
+      </div>
+
+      <p class="cam__status" id="status" role="status" aria-live="polite">Fix the phone so it can't move, with the whole board in view and no darts in it.</p>
+
+      <section class="cam__play" id="play" hidden>
+        <div class="cam__slots" id="slots"></div>
+        <p class="cam__total"><span id="total">0</span></p>
+      </section>
+
+      <div class="cam__actions" id="actions"></div>
+      <p class="cam__note" id="note"></p>
+    </main>
+
+    <dialog class="cam__picker" id="picker" aria-label="Correct this dart">
+      <div class="cam__mults" id="mults"></div>
+      <div class="cam__nums" id="nums"></div>
+      <div class="cam__extras" id="extras"></div>
+    </dialog>
+
+    <script type="module" src="./js/camera.js"></script>
+  </body>
+</html>
