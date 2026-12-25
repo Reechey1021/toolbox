@@ -18,6 +18,7 @@ const $ = (id) => document.getElementById(id);
 const root = $("cam"), video = $("video"), view = $("view"), loupe = $("loupe"), stage = $("stage");
 const vctx = view.getContext("2d");
 
+const BUILD = 3; // shown at the top of the page: bump it with every update
 const SAVED = "reech-darts-camera-v1";
 const WORK = 1200; // long side of the picture used for finding darts
 const LOOK_MS = 90; // how often to look for movement
@@ -39,7 +40,7 @@ let empty = null, last = null; // the board with no darts, and as last seen
 let darts = []; // { dart, sure, why, mm, tip, tail, area, guess, byHand }
 let pulling = false; // darts are coming out
 let arming = false; // waiting for stillness, then taking the board as clear
-let blockedAt = 0, landedAt = 0;
+let blockedAt = 0, landedAt = 0, misses = 0;
 let visits = 0;
 let shots = []; // pictures and answers, for tuning
 
@@ -296,7 +297,7 @@ function fit() {
   vctx.drawImage(frozen, 0, 0);
   drawBoard();
   if (cal.sharpened) status("Do the lines sit on your board's wires?");
-  else status("I couldn't read the red and green rings, so this may be a bit off. More even light helps. Do the lines sit on the wires?", "warn");
+  else status("The lines don't match the red and green rings. One of the four points was probably in the wrong place, so tap again.", "warn");
   actions(["Tap again", () => ((taps = []), askTap())], ["Looks right", play, "primary"]);
   $("note").textContent = `Camera is about ${Math.round(Math.hypot(...cal.cameraMm) / 10)} cm from the bull, ${Math.round(cal.angle)}° off straight on.`;
   remember();
@@ -401,6 +402,13 @@ function clearBoard() {
   arming = false;
   const shot = grab(), img = pixels(shot);
   const found = follow(img);
+  if (!found.found && cal.sharpened) {
+    arming = true;
+    stillSince = performance.now();
+    if (++misses > 4) status("I can't make out the board. Is it lit, and is the phone still pointing at it?", "warn");
+    return;
+  }
+  misses = 0;
   empty = last = { img, cal };
   keepShot("empty", shot, { moved: found.by, found: found.found });
   render();
@@ -424,9 +432,24 @@ function follow(img) {
 }
 const lined = (o) => (o.cal === cal ? o.img : shift(o.img, o.cal, cal));
 
+// Your darts are all the same length, so clear readings teach it what to expect
+// when a tip is hidden.
+let lengths = [];
+function usualLength() {
+  if (lengths.length < 2) return 0;
+  return [...lengths].sort((a, b) => a - b)[lengths.length >> 1];
+}
+
 function measure(waited) {
   const shot = grab(), img = pixels(shot);
   const nudge = follow(img);
+  if (!nudge.found && cal.sharpened) {
+    // Can't see the rings: someone's in the way, or it's gone dark. Don't guess,
+    // and don't forget what the board looked like. Keep trying.
+    if (waited) keepShot("lost", shot, {});
+    blockedAt = performance.now();
+    return status(waited ? "I can't make out the board. Is it lit, and is the phone still pointing at it?" : "Finding the board…", waited ? "warn" : "");
+  }
   const info = { moved: nudge.by, found: nudge.found };
   const here = { img, cal };
   const clear = lined(empty), before = lined(last);
@@ -447,7 +470,7 @@ function measure(waited) {
     }
   }
 
-  const hit = findDart(before, img, cal, darts.length ? mask.mask : null, darts);
+  const hit = findDart(before, img, cal, darts.length ? mask.mask : null, darts, usualLength());
   const grew = now - had;
   Object.assign(info, { kind2: hit.kind, area: hit.area, grew: grew / px2 });
 
@@ -465,7 +488,9 @@ function measure(waited) {
   }
   blockedAt = 0;
 
-  if (hit.kind === "none" && grew < DART_MM2 * px2) {
+  // A "miss" with hardly anything new in the picture is a flicker, not a dart.
+  const flicker = hit.kind === "dart" && hit.dart.seg === 0 && grew < DART_MM2 * px2;
+  if (flicker || (hit.kind === "none" && grew < DART_MM2 * px2)) {
     keepShot("ignored", shot, info); // light, a wobble, someone's shadow
     last = here;
     if (!darts.length) empty = here;
@@ -495,8 +520,9 @@ function measure(waited) {
     if (gone.shot) gone.shot.answer = "dropped";
   }
   darts.push(entry);
+  if (entry.sure && hit.length > 110) lengths = [...lengths, hit.length].slice(-15);
   landedAt = performance.now();
-  entry.shot = keepShot("dart", shot, { ...info, guess: entry.guess, sure: entry.sure, why: entry.why, tip: hit.tip, tail: hit.tail, mm: hit.mm, wire: hit.wire, share: hit.share, slim: hit.slim });
+  entry.shot = keepShot("dart", shot, { ...info, guess: entry.guess, sure: entry.sure, why: entry.why, tip: hit.tip, tail: hit.tail, mm: hit.mm, wire: hit.wire, length: hit.length, share: hit.share, slim: hit.slim });
   render();
   status(
     !entry.dart ? "A dart landed but I couldn't read it. Tap the box to enter it." : entry.sure ? (darts.length === 3 ? "Take your darts out when you're ready." : "Got it. Next dart.") : `Not certain: ${entry.why.join(", ")}. Tap the box if it's wrong.`,
@@ -609,7 +635,7 @@ function keepShot(kind, picture, info = {}) {
 
 async function share() {
   const { H, rings, angle, cameraMm, sharpened, lens } = cal;
-  const data = { app: "reech-darts-camera", version: 2, when: new Date().toISOString(), device: navigator.userAgent, camera: [video.videoWidth, video.videoHeight], crop, taps, cal: { H, rings, angle, cameraMm, sharpened, lens }, shots };
+  const data = { app: "reech-darts-camera", version: 2, build: BUILD, when: new Date().toISOString(), device: navigator.userAgent, camera: [video.videoWidth, video.videoHeight], crop, taps, cal: { H, rings, angle, cameraMm, sharpened, lens }, shots };
   const file = new File([JSON.stringify(data)], "darts-camera-test.json", { type: "application/json" });
   if (navigator.canShare?.({ files: [file] })) {
     try {
@@ -629,3 +655,4 @@ async function share() {
 
 addEventListener("resize", () => view.width && place());
 actions(["Start the camera", start, "primary"]);
+$("build").textContent = `Test ${BUILD}`;

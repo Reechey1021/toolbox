@@ -16,7 +16,7 @@
     <main class="cam" id="cam" data-step="start">
       <header class="cam__head">
         <h1>Camera scoring</h1>
-        <span class="cam__tag">Test</span>
+        <span class="cam__tag" id="build">Loading…</span>
       </header>
 
       <div class="cam__stage" id="stage">
@@ -42,6 +42,12 @@
       <div class="cam__extras" id="extras"></div>
     </dialog>
 
-    <script type="module" src="./js/camera.js"></script>
+    <script type="module">
+      // Browsers hold on to old files for a while after an update. This page
+      // changes often, so always fetch the latest before starting.
+      const files = ["./js/camera.js", "./js/engine/vision.js", "./js/engine/board.js", "./css/camera.css"];
+      await Promise.all(files.map((f) => fetch(f, { cache: "reload" }).catch(() => {})));
+      await import("./js/camera.js");
+    </script>
   </body>
 </html>

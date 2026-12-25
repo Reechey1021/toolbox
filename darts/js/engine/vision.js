@@ -105,8 +105,9 @@ function ringColour(img, [x, y]) {
   if (xi < 0 || yi < 0 || xi >= img.width || yi >= img.height) return 0;
   const i = (yi * img.width + xi) * 4;
   const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-  if (r > 70 && r > g * 1.7 && r > b * 1.5) return 1;
-  if (g > 50 && g > r * 1.3 && g > b * 1.12) return 2;
+  const white = img.white || 235; // how bright this board's white segments are
+  if (r > white * 0.21 && r > g * 1.7 && r > b * 1.5) return 1;
+  if (g > white * 0.16 && g > r * 1.3 && g > b * 1.12) return 2;
   return 0;
 }
 
@@ -163,6 +164,17 @@ function wireAngle(img, H, i, r) {
 export function calibrate(img, taps, lens = null) {
   let H = fitHomography(TAPS.map((t) => cornerMm(t.corner)), taps);
   if (!H) return null;
+  // Judge colours against the white segments, so a dim room works too.
+  const whites = [];
+  for (let i = 1; i < 20; i += 2) {
+    for (const r of [55, 75, 125, 145]) {
+      const [x, y] = apply(H, polar(r, i * 18)).map(Math.round);
+      if (x < 0 || y < 0 || x >= img.width || y >= img.height) continue;
+      const k = (y * img.width + x) * 4;
+      whites.push(Math.max(img.data[k], img.data[k + 1], img.data[k + 2]));
+    }
+  }
+  img.white = clamp(median(whites) || 235, 60, 255);
   let sharpened = false;
   for (let pass = 0; pass < 6; pass++) {
     const reach = pass ? 18 : 30; // rough taps first, then tighter
@@ -475,7 +487,8 @@ function bestLine(ev, w, h, cal, box, before) {
 //   { kind: "dart", tip, mm, dart, wire, sure, why, tail }
 // before: optional mask of darts already in the board (from dartMask).
 // others: those darts' own readings, [{ tip, tail }].
-export function findDart(ref, cur, cal, before = null, others = []) {
+// usual: how long these darts normally measure (the `length` of clear readings).
+export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
   const w = ref.width, h = ref.height;
   const area = region(cal);
   const { d: raw, shade } = difference(ref, cur, area);
@@ -571,7 +584,48 @@ export function findDart(ref, cur, cal, before = null, others = []) {
   }
   tipS = follow(Math.max(1, Math.round(0.8 * px)));
   const n = [-u[1], u[0]];
-  const tip = [o[0] + u[0] * (tipS + 1.6), o[1] + u[1] * (tipS + 1.6)];
+
+  // A steel point can all but vanish over a red or green ring. Averaged along
+  // its length it still stands out from what's either side, so look past where
+  // the clear part ended.
+  const strip = (s, c) => {
+    let v = 0, m = 0;
+    for (let k = -4; k <= 4; k++) {
+      const x = Math.round(o[0] + u[0] * (s + k) + n[0] * c), y = Math.round(o[1] + u[1] * (s + k) + n[1] * c);
+      if (x > 0 && y > 0 && x < w && y < h) (v += d[y * w + x]), m++;
+    }
+    return m ? v / m : 0;
+  };
+  const faint = (s) => {
+    let on = 0;
+    for (let c = -2; c <= 2; c++) on = Math.max(on, strip(s, c));
+    const off = median([-8, -7, -6, -5, 5, 6, 7, 8].map((c) => strip(s, c)));
+    return on > off + Math.max(3, noise * 1.2) && on > off * 1.8;
+  };
+  let faintEnd = tipS, quiet = 0;
+  for (let s = tipS - 4; s > tipS - 38 * per; s -= 1) {
+    if (faint(s)) (faintEnd = s), (quiet = 0);
+    else if (++quiet > 5 * px) break;
+  }
+  if (faintEnd < tipS - 5) tipS = faintEnd - 2; // the averaging window reaches 4px past the tip
+  let tip = [o[0] + u[0] * (tipS + 1.6), o[1] + u[1] * (tipS + 1.6)];
+  const tail = [o[0] + u[0] * line.len, o[1] + u[1] * line.len];
+  const lengthAt = (p) => (((tail[0] - p[0]) * u[0] + (tail[1] - p[1]) * u[1]) / cal.outAt(p).full) * 165;
+
+  // Does the visible part stop right where an earlier dart is?
+  const covered = others.some((q) => {
+    if (!q.tip) return false;
+    const v = [q.tail[0] - q.tip[0], q.tail[1] - q.tip[1]], l = Math.hypot(...v) || 1;
+    const p = [tip[0] - u[0] * 2 * px - q.tip[0], tip[1] - u[1] * 2 * px - q.tip[1]];
+    const s = (p[0] * v[0] + p[1] * v[1]) / l;
+    return s > 0 && s < l * 1.05 && Math.abs(p[0] * v[1] - p[1] * v[0]) / l < (s > l * 0.6 ? 20 : 6) * px;
+  });
+  // Darts in a set are all the same length, so work out where the tip must be.
+  let worked = false;
+  if (covered && usual && lengthAt(tip) < usual - 15) {
+    for (let k = 0; k < 120 * px && lengthAt(tip) < usual; k++) tip = [tip[0] - u[0], tip[1] - u[1]];
+    worked = true;
+  }
   const mm = apply(cal.Hinv, tip);
   const { dart, wire } = scoreAt(cal, mm);
   if (Math.hypot(...mm) > 240) return { kind: "none", area: changed };
@@ -605,20 +659,14 @@ export function findDart(ref, cur, cal, before = null, others = []) {
   // Anything that makes the answer doubtful.
   const why = [];
   const lean = Math.acos(clamp(u[0] * at.u[0] + u[1] * at.u[1], -1, 1)) * (180 / Math.PI);
-  const length = ((line.len - tipS) / at.full) * 165;
+  const length = lengthAt(tip);
   if (wire < 1.8) why.push("close to a wire");
   if (lean > 30) why.push("odd angle");
   if (length < 85) why.push("only part of the dart is visible");
-  // The tip can't be trusted if it stops right where an earlier dart is.
-  const covered = others.some((q) => {
-    if (!q.tip) return false;
-    const v = [q.tail[0] - q.tip[0], q.tail[1] - q.tip[1]], l = Math.hypot(...v) || 1;
-    const p = [tip[0] - u[0] * 2 * px - q.tip[0], tip[1] - u[1] * 2 * px - q.tip[1]];
-    const s = (p[0] * v[0] + p[1] * v[1]) / l;
-    return s > 0 && s < l * 1.05 && Math.abs(p[0] * v[1] - p[1] * v[0]) / l < (s > l * 0.6 ? 20 : 6) * px;
-  });
-  if (covered) why.push("tip may be behind another dart");
-  return { kind: "dart", tip, mm, dart, wire, length, share, slim, sure: !why.length, why, tail: [o[0] + u[0] * line.len, o[1] + u[1] * line.len], area: changed };
+  if (dart.seg === 0 && Math.hypot(...mm) < 190) why.push("just outside the doubles");
+  if (worked) why.push("tip is hidden, so this is worked out from the dart's length");
+  else if (covered) why.push("tip may be behind another dart");
+  return { kind: "dart", tip, mm, dart, wire, length, share, slim, sure: !why.length, why, tail, worked, area: changed };
 }
 
 // Everything standing in the board now, compared with the empty board.
