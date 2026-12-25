@@ -8,6 +8,7 @@ import { getSettings, setSetting } from "../services/settings.js";
 import { exportAll, importAll, wipeEverything } from "../services/storage.js";
 import { downloadJson, pickJsonFile } from "../services/device.js";
 import * as caller from "../services/caller.js";
+import { canUseCamera } from "../services/dartcam.js";
 import { VERSION, BUILD_DATE } from "../version.js";
 
 export function settingsScreen() {
@@ -99,10 +100,11 @@ export function settingsScreen() {
           options: [
             { value: "keypad", label: "Keypad" },
             { value: "darts", label: "Dart pad" },
+            ...(canUseCamera() ? [{ value: "camera", label: "Camera" }] : []),
           ],
           onChange: (v) => setSetting("inputMode", v),
         }),
-        h("span", { class: "row__hint" }, "Keypad: type the visit total. Dart pad: tap each dart. You can switch during a match.")
+        h("span", { class: "row__hint" }, "Keypad: type the visit total. Dart pad: tap each dart. Camera: your phone watches the board and scores for you. You can switch during a match.")
       ),
       switchRow({
         label: "Track checkout doubles",

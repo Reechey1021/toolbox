@@ -1,7 +1,9 @@
 // screens/game/dock.js
-// The input tray under the scoreboard. Two modes:
+// The input tray under the scoreboard:
 //   keypad    type the visit total, or tap a quick score
 //   darts     tap each dart (multiplier, then number)
+//   camera    the total, and the three darts the camera read; tap one to correct it
+// (Voice is the keypad with a microphone in place of the keys.)
 // The dock only renders and reports taps; the game screen decides what they mean.
 
 import { h } from "../../ui/dom.js";
@@ -88,17 +90,41 @@ export function createDock(on) {
     el.replaceChildren(entryRow(display, "Switch to keypad", "keypad"), mults, pad);
   }
 
-  function build(mode) {
+  function buildCamera() {
+    refs.total = h("span", { class: "cam__total num" });
+    refs.hint = h("span", { class: "entry__hint" });
+    const display = h("div", { class: "entry__display entry__display--camera", "aria-live": "polite" }, refs.total, refs.hint);
+    refs.darts = [0, 1, 2].map((i) => {
+      const label = h("span", { class: "camdart__label num" });
+      const value = h("span", { class: "camdart__value num" });
+      return { label, value, el: h("button", { class: "camdart", type: "button", onclick: () => on.correct(i) }, label, value) };
+    });
+    refs.enter = h("button", { class: "btn btn--primary", type: "button", onclick: on.enter }, "Enter score");
+    el.replaceChildren(
+      entryRow(display, "", "keypad"),
+      h(
+        "div",
+        { class: "campanel" },
+        h("div", { class: "camdarts", role: "group", "aria-label": "Darts this visit" }, refs.darts.map((d) => d.el)),
+        h("div", { class: "campanel__actions" }, h("button", { class: "btn btn--quiet", type: "button", onclick: on.recalibrate }, icon("camera", { size: 20 }), "Recalibrate"), refs.enter)
+      )
+    );
+  }
+
+  // next: { mode, icon, label } for the button that switches input, or null to hide it.
+  function build(mode, next = null) {
     refs = {};
     el.dataset.mode = mode;
     if (mode === "darts") buildDartPad();
+    else if (mode === "camera") buildCamera();
     else buildKeypad();
-    // Keypad, then dart pad, then voice: the button offers the next one.
-    const next = { keypad: ["Use the dart pad", "target"], darts: ["Use voice", "mic"], voice: ["Use the keypad", "keypad"] }[mode];
-    if (next && refs.mode) {
-      refs.mode.setAttribute("aria-label", next[0]);
-      refs.mode.title = next[0];
-      refs.mode.replaceChildren(icon(next[1]));
+    if (!refs.mode) return;
+    refs.mode.classList.toggle("is-hidden", !next);
+    refs.mode.disabled = !next;
+    if (next) {
+      refs.mode.setAttribute("aria-label", next.label);
+      refs.mode.title = next.label;
+      refs.mode.replaceChildren(icon(next.icon));
     }
   }
 
@@ -124,6 +150,23 @@ export function createDock(on) {
         refs.value.classList.toggle("is-placeholder", !v.value);
       }
       refs.enter.disabled = !v.canEnter;
+      return;
+    }
+
+    if (v.mode === "camera") {
+      refs.total.textContent = v.total;
+      el.classList.toggle("is-complete", Boolean(v.complete));
+      refs.enter.disabled = !v.canEnter;
+      refs.darts.forEach((d, i) => {
+        const s = v.slots[i];
+        d.label.textContent = s ? s.label : "";
+        d.value.textContent = s && s.value !== null ? s.value : "";
+        d.el.disabled = i > v.slots.length || Boolean(v.locked);
+        d.el.classList.toggle("is-filled", Boolean(s));
+        d.el.classList.toggle("is-unsure", Boolean(s?.unsure));
+        d.el.classList.toggle("is-next", !s && i === v.slots.length && !v.complete);
+        d.el.setAttribute("aria-label", s ? `Dart ${i + 1}: ${s.label}. Tap to correct` : `Dart ${i + 1}. Tap to add it by hand`);
+      });
       return;
     }
 

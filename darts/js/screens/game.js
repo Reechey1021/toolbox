@@ -12,14 +12,12 @@ import { currentLeg, legsToWin, lastVisit, totalEvent, dartsEvent, describeForma
 import { getOwner } from "../services/profile.js";
 import { matchStats } from "../engine/stats.js";
 import { getActive, activeState, pushEvent, undoLastHuman, hasHumanEvent, restartLeg, discardActive, isOnline, onActiveChange } from "../services/session.js";
-import { canScoreNow, canUndoNow, onlineState, onOnlineChange, stepAway, closeLobby, isAway, restartMatch } from "../services/online.js";
+import { canScoreNow, canUndoNow, uidOf, onlineState, onOnlineChange, stepAway, closeLobby, isAway, restartMatch } from "../services/online.js";
 import { createChat } from "./parts/chat.js";
 import { voicePanel } from "./parts/voicePanel.js";
 import { openMatchInfo } from "./parts/rules.js";
 import { attachVoice, initVoiceUI, startVoiceAuto, stopVoice, nudgeVoiceAfterGameActivity, voiceTurnChanged } from "../services/voice.js";
 
-const MODES_CYCLE = ["keypad", "darts", "voice"];
-const MODE_LABEL = { keypad: "Use the keypad", darts: "Use the dart pad", voice: "Use voice" };
 import { isBot, isBotTurn, nemesisVisit, nemesisLegTarget, profileOf } from "../engine/nemesis/index.js";
 import { nemesisThought } from "../engine/nemesis/thoughts.js";
 import { getSettings, setSetting } from "../services/settings.js";
@@ -28,6 +26,17 @@ import { keepAwake, tap } from "../services/device.js";
 import { playerCard, legLog } from "./game/board.js";
 import { createDock } from "./game/dock.js";
 import { askCheckout, askDoubleDarts, askCheckInDart, showLegWon } from "./game/prompts.js";
+import { createCameraScorer } from "./game/cameraScorer.js";
+import { canUseCamera, sharePictures } from "../services/dartcam.js";
+
+// The ways to enter a score. The button in the tray goes through them in order.
+const MODES = {
+  keypad: { label: "Use the keypad", icon: "keypad" },
+  darts: { label: "Use the dart pad", icon: "target" },
+  voice: { label: "Use voice", icon: "mic" },
+  camera: { label: "Use the camera", icon: "camera" },
+};
+const MODES_CYCLE = Object.keys(MODES).filter((m) => m !== "camera" || canUseCamera());
 
 const AUTO_SUBMIT_MS = 550;
 // Nemesis's throwing rhythm (ms). The first visit of a leg waits for the caller.
@@ -59,6 +68,7 @@ export function gameScreen() {
   const waitingOnOthers = () => onlineMatch && !state.finished && !canScoreNow();
 
   let mode = MODES_CYCLE.includes(getSettings().inputMode) ? getSettings().inputMode : "keypad";
+  let shown = mode; // what the tray has built: the camera lends its place to the keypad for other players' throws
   let buffer = ""; // keypad digits
   let pending = []; // darts entered this visit
   let mult = 1;
@@ -93,7 +103,41 @@ export function gameScreen() {
     number: (n) => (tap(), addDart(makeDart(n, mult))),
     bull: (full) => (tap(), addDart(makeDart(25, full ? 2 : 1))),
     miss: () => (tap(), addDart(MISS)),
+    correct: (i) => (tap(), !busy && camera.correct(i)),
+    recalibrate: () => (tap(), recalibrate()),
   });
+
+  // ---------------------------------------------------------------- camera
+
+  const camera = createCameraScorer({
+    changed: () => mounted && refresh(),
+    visit: (darts) => submitDarts(darts),
+    canSubmit: () => !busy && !botActive && !state.finished && !waitingOnOthers() && !isSheetOpen(),
+  });
+
+  // Is it this phone's player throwing? Offline, everyone throws at this board.
+  const myThrow = () => !onlineMatch || uidOf(cfg, currentLeg(state).thrower) === onlineState().uid;
+  // Online, the camera is only for your own throws. If anyone can score, you get
+  // the keypad for the others'.
+  const trayMode = () => (mode === "camera" && !myThrow() && canScoreNow() ? "keypad" : mode);
+
+  function syncCamera() {
+    if (mode !== "camera") return;
+    camera.setTurn(state.finished || !myThrow() ? "off" : botActive || isBotTurn(state) || waitingOnOthers() ? "wait" : "mine");
+  }
+
+  // Ask for the camera and find the board; back to the keypad if that's cancelled.
+  async function startCamera() {
+    const ok = await camera.setup();
+    if (!alive) return camera.stop();
+    if (ok || camera.running()) return refresh();
+    camera.abandon();
+    if (mode === "camera") switchMode("keypad", { save: false });
+  }
+  async function recalibrate() {
+    if (busy) return;
+    await startCamera();
+  }
 
   // Online: the chat panel (under the keypad on wide screens) and the phone's chat button badge.
   const chat = onlineMatch ? createChat() : null;
@@ -144,7 +188,9 @@ export function gameScreen() {
   );
   // The tray rebuilds its contents when the input mode changes, so the panel is re-added each time.
   function buildDock(m) {
-    dock.build(m);
+    shown = m;
+    const up = MODES_CYCLE[(MODES_CYCLE.indexOf(mode) + 1) % MODES_CYCLE.length];
+    dock.build(m, m === "keypad" && mode === "camera" ? null : { mode: up, ...MODES[up] });
     // Voice: the keypad's display shows what was heard; the microphone takes the keys' place.
     if (m === "voice") {
       dock.el.querySelector(".entry")?.after(voicePanel());
@@ -222,6 +268,12 @@ export function gameScreen() {
   }
 
   function refresh() {
+    syncCamera();
+    if (trayMode() !== shown) {
+      buffer = "";
+      error = null;
+      buildDock(trayMode());
+    }
     const leg = currentLeg(state);
     const stats = matchStats(state);
     legTitle.textContent = state.sides.length === 1 ? `Leg ${leg.index + 1} of ${need}` : `Leg ${leg.index + 1}`;
@@ -229,14 +281,14 @@ export function gameScreen() {
 
     const view = { state, stats, need };
     let pv = null;
-    const live = botPending.length ? botPending : mode === "darts" ? pending : [];
+    const live = botPending.length ? botPending : botActive ? [] : shown === "darts" ? pending : shown === "camera" ? camera.darts() : [];
     if (live.length) {
       const p2 = preview(live);
-      if (live === pending) pv = p2;
+      if (live !== botPending) pv = p2;
       if (p2.ok && !p2.bust) {
         view.activeRemaining = p2.remaining;
         view.activeCheckedIn = p2.checkedIn;
-        view.dartsLeft = Math.max(0, 3 - live.length);
+        view.dartsLeft = Math.max(0, 3 - (live === botPending || shown !== "camera" ? live.length : camera.view().slots.length));
       }
     }
     replaceChildren(board, state.sides.map((_, i) => playerCard(view, i)));
@@ -253,10 +305,27 @@ export function gameScreen() {
     const leg = currentLeg(state);
     const side = leg.current;
     const thrower = leg.thrower;
-    const canUndo = hasHumanEvent(isBotPlayer) || buffer.length > 0 || pending.length > 0;
-    const base = { mode: mode === "voice" ? "keypad" : mode, canUndo, locked: busy };
+    const cam = shown === "camera" ? camera.view() : null;
+    const canUndo = hasHumanEvent(isBotPlayer) || buffer.length > 0 || pending.length > 0 || Boolean(cam?.slots.length);
+    const base = { mode: shown === "voice" ? "keypad" : shown, canUndo, locked: busy };
 
-    if (mode !== "darts") {
+    if (cam) {
+      // The total sits above the three darts; the line under it says what's next.
+      const over = Boolean(pv && (pv.bust || pv.checkout));
+      let hint = camera.running() ? `${nameOf(thrower)} to throw` : "Setting up the camera…";
+      let tone = "";
+      if (pv && pv.ok) {
+        const pull = over || cam.full ? ", take your darts out" : "";
+        if (pv.bust) [hint, tone] = [`Bust${pull}`, "bad"];
+        else if (pv.checkout) [hint, tone] = [`Checkout${pull}`, "ok"];
+        else hint = `${pv.checkedIn ? `Leaves ${pv.remaining}` : "Needs a double to start"}${pull}`;
+      }
+      if (cam.note) ({ text: hint, tone } = cam.note);
+      const thrown = camera.darts().reduce((s, d) => s + d.value, 0);
+      return { ...base, slots: cam.slots, total: pv?.bust ? "Bust" : String(pv?.ok ? (pv.raw ?? thrown) : 0), hint, tone, complete: over || cam.full, canEnter: cam.canEnter && !busy };
+    }
+
+    if (shown !== "darts") {
       if (error) return { ...base, value: buffer, hint: error, tone: "bad", canEnter: false };
       if (!buffer) return { ...base, value: "", placeholder: "Score", hint: `${nameOf(thrower)} to throw`, tone: "", canEnter: false, quickCheckout: quickCheckoutValue() };
       const o = scoreVisit({ remaining: leg.remaining[side], checkedIn: leg.checkedIn[side], rules: rulesFor(side), input: { kind: "total", score: Number(buffer) } });
@@ -304,7 +373,7 @@ export function gameScreen() {
   function backspace() {
     if (busy) return;
     error = null;
-    if (mode === "darts") {
+    if (shown === "darts") {
       clearTimeout(autoTimer);
       pending.pop();
     } else {
@@ -314,7 +383,8 @@ export function gameScreen() {
   }
 
   function enter() {
-    if (mode === "darts") return submitDarts();
+    if (shown === "camera") return camera.enter();
+    if (shown === "darts") return submitDarts();
     if (!buffer) return;
     submitTotal(Number(buffer));
   }
@@ -395,21 +465,21 @@ export function gameScreen() {
     }
   }
 
-  async function submitDarts() {
+  async function submitDarts(darts = pending) {
     clearTimeout(autoTimer);
     if (busy || state.finished) return;
     const leg = currentLeg(state);
     busy = true;
     try {
-      await commit(dartsEvent(leg.thrower, pending));
+      await commit(dartsEvent(leg.thrower, darts));
     } finally {
       busy = false;
       refresh();
     }
   }
 
-  // Keypad, dart pad, voice: the toggle cycles through them; the menu can jump to one.
-  function switchMode(to = null) {
+  // Keypad, dart pad, voice, camera: the toggle cycles through them; the menu can jump to one.
+  function switchMode(to = null, { save = true } = {}) {
     clearTimeout(autoTimer);
     if (pending.length || buffer) {
       pending = [];
@@ -417,11 +487,13 @@ export function gameScreen() {
     }
     if (mode === "voice") stopVoice();
     mode = to ?? MODES_CYCLE[(MODES_CYCLE.indexOf(mode) + 1) % MODES_CYCLE.length];
-    setSetting("inputMode", mode);
+    if (save) setSetting("inputMode", mode);
+    if (mode !== "camera") camera.stop();
     error = null;
     mult = 1;
-    buildDock(mode);
+    buildDock(trayMode());
     refresh();
+    if (mode === "camera") startCamera();
   }
 
   // ---------------------------------------------------------------- committing
@@ -507,6 +579,8 @@ export function gameScreen() {
 
   async function doUndo({ quiet = false } = {}) {
     if (botActive) cancelBot();
+    if (busy) return;
+    if (camera.reset()) return refresh();
     if (onlineMatch && !(pending.length || buffer || error) && !canUndoNow()) {
       toast("Only the player who threw it can undo that visit", { tone: "bad" });
       return;
@@ -676,11 +750,15 @@ export function gameScreen() {
   async function openMenu() {
     const callerOn = getSettings().callerEnabled;
     const hasVisits = currentLeg(state).visits.length > 0;
+    const inputOptions = [
+      ...MODES_CYCLE.filter((m) => m !== mode).map((m) => ({ label: MODES[m].label, value: `mode:${m}` })),
+      ...(camera.running() ? [{ label: "Share camera pictures", value: "pictures", sub: "The last few it judged, to help improve it" }] : []),
+    ];
     const choice = await choose({
       title: "Match options",
       options: onlineMatch
         ? [
-            ...MODES_CYCLE.filter((m) => m !== mode).map((m) => ({ label: MODE_LABEL[m], value: `mode:${m}` })),
+            ...inputOptions,
             { label: callerOn ? "Turn the caller off" : "Turn the caller on", value: "caller" },
             { label: "Leave for now", value: "away", sub: "Your seat is kept. Come back any time." },
             ...(onlineState().isHost
@@ -691,7 +769,7 @@ export function gameScreen() {
               : []),
           ]
         : [
-            ...MODES_CYCLE.filter((m) => m !== mode).map((m) => ({ label: MODE_LABEL[m], value: `mode:${m}` })),
+            ...inputOptions,
             { label: callerOn ? "Turn the caller off" : "Turn the caller on", value: "caller" },
             { label: "Restart this leg", value: "restart", disabled: !hasVisits },
             { label: "End match", value: "end", tone: "danger" },
@@ -713,6 +791,7 @@ export function gameScreen() {
       return;
     }
     if (typeof choice === "string" && choice.startsWith("mode:")) switchMode(choice.slice(5));
+    if (choice === "pictures" && !(await sharePictures())) toast("No pictures yet. Throw a dart first");
     if (choice === "caller") {
       setSetting("callerEnabled", !callerOn);
       toast(callerOn ? "Caller off" : "Caller on");
@@ -751,7 +830,15 @@ export function gameScreen() {
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-    if (mode === "keypad") {
+    if (shown === "camera") {
+      if (k === "Enter") camera.enter();
+      else if (k.toLowerCase() === "u") doUndo();
+      else return;
+      e.preventDefault();
+      return;
+    }
+
+    if (shown === "keypad") {
       if (/^\d$/.test(k)) pressDigit(k);
       else if (k === "Backspace") backspace();
       else if (k === "Enter") enter();
@@ -796,8 +883,9 @@ export function gameScreen() {
 
   // ---------------------------------------------------------------- lifecycle
 
-  buildDock(mode);
   let mounted = false;
+  let alive = true;
+  buildDock(trayMode());
   let offRemote = null;
   let offOnline = null;
   refresh();
@@ -808,10 +896,12 @@ export function gameScreen() {
     afterMount() {
       mounted = true;
       if (mode === "voice") startVoiceAuto(); // listening by default, as before
+      if (mode === "camera") startCamera();
       if (onlineMatch) {
         offRemote = onActiveChange(onRemoteChange);
         offOnline = onOnlineChange(() => {
           paintBadge();
+          if (mode === "camera") return refresh();
           renderBotPanel();
           dock.update(entryView(null));
         });
@@ -825,6 +915,8 @@ export function gameScreen() {
       maybeStartBot();
     },
     destroy() {
+      alive = false;
+      camera.stop();
       stopVoice();
       offRemote?.();
       offOnline?.();

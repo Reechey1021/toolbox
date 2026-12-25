@@ -25,6 +25,7 @@ import { nemesisThought } from "../js/engine/nemesis/thoughts.js";
 import { rivalry } from "../js/engine/nemesis/rivalry.js";
 import { createArcade, replayArcade, arcadeTurn, previewDarts } from "../js/engine/arcade/core.js";
 import { MODES } from "../js/engine/arcade/modes.js";
+import { SECTORS, cornerMm, fitHomography, apply as mapPoint, scoreAt } from "../js/engine/vision.js";
 import { rewritePlayerId, planSync, mergeProfile, pairId, makeFriendCode, normaliseCode, statsSummary, CODE_CHARS, involves, visibleTo } from "../js/engine/records.js";
 
 const tests = [];
@@ -54,6 +55,25 @@ test("dart codes round-trip", () => {
   eq(dartLabel(parseDart("25")), "25");
   eq(dartLabel(parseDart("20")), "20");
   eq(makeDart(25, 3).value, 50, "treble bull clamps to bull");
+});
+
+// ---------------------------------------------------------------- camera
+test("camera: the numbers run round the board in the real order", () => {
+  eq(SECTORS, [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5]);
+});
+
+test("camera: four corners map the board onto the picture and back", () => {
+  const at = ([x, y]) => [(700 + 2 * x + 0.3 * y) / (1 + 0.0004 * x), (900 + 0.1 * x + 2.4 * y) / (1 + 0.0004 * x)];
+  const H = fitHomography([0, 5, 10, 15].map((i) => cornerMm(i)), [0, 5, 10, 15].map((i) => at(cornerMm(i))));
+  for (const p of [[0, 0], [50, -90], [-120, 40]]) mapPoint(H, p).forEach((v, k) => near(v, at(p)[k], 0.05));
+});
+
+test("camera: a spot on the board scores what it should", () => {
+  const ring = (v) => Array(20).fill(v);
+  const cal = { bull: 6.35, outerBull: 16, rings: { trebleIn: ring(95), trebleOut: ring(105), doubleIn: ring(160), doubleOut: ring(170) } };
+  const code = (x, y) => dartCode(scoreAt(cal, [x, y]).dart);
+  eq([code(0, 0), code(10, 0), code(0, -100), code(0, -165), code(0, -130), code(100, 0), code(-100, 0), code(0, 165), code(0, -180)], ["DB", "SB", "T20", "D20", "S20", "T6", "T11", "D3", "M"]);
+  ok(scoreAt(cal, [0, -94]).wire < 1.5, "close to the treble wire");
 });
 
 // ---------------------------------------------------------------- rules

@@ -1501,3 +1501,330 @@ button.entry__display:disabled {
   visibility: hidden;
   pointer-events: none;
 }
+
+/* ---------------------------------------------------------------- camera input */
+
+/* The video itself: iPhones only keep a camera running while its video is on
+   the page, so it stays, too small and faint to see. */
+.dartcam-video {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0.01;
+  pointer-events: none;
+}
+
+.entry__side.is-hidden {
+  visibility: hidden;
+}
+
+.entry__display--camera {
+  min-height: var(--cam-display);
+}
+
+.cam__total {
+  font-size: 4.25rem;
+  font-weight: 850;
+  letter-spacing: var(--tight);
+  line-height: 1;
+}
+
+.entry__display--camera .entry__hint {
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+  min-height: 1.25em;
+}
+
+.entry__hint[data-tone="warn"] {
+  color: var(--warn);
+}
+
+/* As tall as the keypad it stands in for, so the scoreboard doesn't jump:
+   its display and quick scores, less this one's taller display. */
+.dock {
+  --cam-display: 112px;
+  --cam-rest: 156px;
+}
+
+.campanel {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--s2);
+  min-height: calc(var(--key-h) * 4 + var(--s2) * 3 + var(--cam-rest) - var(--cam-display));
+}
+
+.camdarts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s2);
+}
+
+.camdart {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 84px;
+  border-radius: var(--r-card);
+  border: 1.5px dashed var(--line-strong);
+  color: var(--ink);
+  transition:
+    background 120ms,
+    transform 90ms;
+}
+
+.camdart.is-next {
+  border-style: solid;
+  border-color: var(--marble);
+}
+
+.camdart.is-filled {
+  border: 0;
+  background: var(--surface-2);
+}
+
+.camdart.is-unsure {
+  box-shadow: inset 0 0 0 2px var(--warn);
+}
+
+.camdart:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.camdart__label {
+  font-size: clamp(2.25rem, 14vw, 3.75rem);
+  font-weight: 850;
+  letter-spacing: var(--tight);
+  line-height: 1;
+}
+
+.camdart__value {
+  color: var(--ink-2);
+  font-size: var(--fs-20);
+  font-weight: 650;
+  line-height: 1;
+}
+
+.camdart__label:empty,
+.camdart__value:empty {
+  display: none;
+}
+
+.dock.is-complete .camdart.is-filled:not(.is-unsure) {
+  background: var(--varden);
+  color: var(--obsidian);
+}
+
+.dock.is-complete .camdart.is-filled:not(.is-unsure) .camdart__value {
+  color: var(--slab-ink-2);
+}
+
+.campanel__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s2);
+}
+
+.campanel__actions .btn {
+  flex-direction: row;
+  gap: 8px;
+}
+
+@media (max-height: 740px) {
+  .dock {
+    --cam-display: 92px;
+    --cam-rest: 100px;
+  }
+
+  .cam__total {
+    font-size: 3.25rem;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 560px) {
+  .dock {
+    --cam-display: 60px;
+    --cam-rest: 60px;
+  }
+
+  .cam__total {
+    font-size: 2rem;
+  }
+
+  .camdart {
+    min-height: 0;
+  }
+
+  .camdart__label {
+    font-size: 2rem;
+  }
+
+  .campanel__actions .btn {
+    min-height: 44px;
+  }
+}
+
+/* Correcting a dart: the whole screen on a phone. */
+.sheet--dartpick {
+  max-width: 560px;
+}
+
+.dartpick {
+  --key-h: clamp(48px, 8.4vh, 72px);
+  display: grid;
+  gap: var(--s3);
+}
+
+.dartpick__mults,
+.dartpick__extras {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s2);
+}
+
+.dartpick__nums {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s2);
+}
+
+.dartpick .key {
+  font-size: var(--fs-20);
+}
+
+.dartpick__mult[aria-pressed="true"] {
+  background: var(--varden);
+  color: var(--obsidian);
+}
+
+.dartpick .key.is-current {
+  box-shadow: inset 0 0 0 2px var(--marble);
+}
+
+@media (max-width: 639px) {
+  .sheet--dartpick {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    max-height: none;
+    padding-top: calc(var(--s4) + var(--safe-top));
+    border: 0;
+    border-radius: 0;
+  }
+
+  .sheet--dartpick .sheet__body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+}
+
+/* Setting up the camera: always the whole screen. */
+.sheet-layer:has(> .sheet--camera) {
+  padding: 0;
+}
+
+.sheet--camera {
+  display: flex;
+  flex-direction: column;
+  max-width: none;
+  height: 100vh;
+  height: 100dvh;
+  max-height: none;
+  padding: calc(var(--s2) + var(--safe-top)) 0 calc(var(--s4) + var(--safe-bottom));
+  border: 0;
+  border-radius: 0;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.sheet--camera,
+.sheet--camera * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sheet--camera .sheet__head {
+  align-items: center;
+  padding: 0 var(--s4) var(--s2);
+}
+
+.sheet--camera .sheet__title {
+  padding: 0;
+  font-size: var(--fs-20);
+}
+
+.sheet--camera .sheet__close {
+  margin: 0 -10px 0 0;
+}
+
+.sheet--camera .sheet__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin: 0;
+}
+
+.camsetup__stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #06151d;
+  touch-action: none;
+}
+
+.camsetup__video,
+.camsetup__view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.camsetup__video {
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.camsetup__status {
+  min-height: 4.6em;
+  margin: 0 auto;
+  padding: var(--s3) var(--s4) var(--s2);
+  width: 100%;
+  max-width: 560px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.camsetup__status[data-tone="warn"] {
+  color: var(--warn);
+}
+
+.camsetup__status[data-tone="bad"] {
+  color: var(--bad);
+}
+
+.camsetup__actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: var(--s2);
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 0 var(--s4);
+}
+
+.camsetup__actions .btn {
+  padding-inline: var(--s2);
+}

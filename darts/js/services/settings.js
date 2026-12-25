@@ -9,7 +9,7 @@ const DEFAULTS = Object.freeze({
   callerEnabled: true,
   callerRemaining: true, // "you require 32"
   callerVolume: 0.9,
-  inputMode: "keypad", // "keypad" | "darts"
+  inputMode: "keypad", // "keypad" | "darts" | "voice" | "camera"
   trackDoubles: true, // default for new matches
   keepAwake: true,
   haptics: true,

@@ -6,7 +6,7 @@
 // The page tells the worker which files it loaded (see main.js), so there's no
 // file list to keep up to date here.
 
-const CACHE_VERSION = "v5.1.0";
+const CACHE_VERSION = "v5.2.0";
 const APP_CACHE = `darts-app-${CACHE_VERSION}`;
 const AUDIO_CACHE = "darts-audio-v1";
 
@@ -62,8 +62,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // "no-cache" checks with the server every time (quick if nothing changed), so
+  // an update never arrives as a mix of old and new files.
   event.respondWith(
-    fetch(req)
+    fetch(req, req.mode === "navigate" ? undefined : { cache: "no-cache" })
       .then((res) => {
         if (res.ok) {
           const copy = res.clone();

@@ -43,6 +43,7 @@ let gain = null;
 let unlocked = false;
 let token = 0;
 let playing = [];
+let busyUntil = 0; // when the last clip in line ends, on the audio clock
 const cache = new Map(); // path -> Promise<{ buffer, start, duration } | null>
 
 function audioContextClass() {
@@ -144,17 +145,19 @@ export function stop() {
     }
   }
   playing = [];
+  busyUntil = 0;
 }
 
 // Play a sequence. Each step is a clip path, or { clip, pause } to add a pause after it.
-export async function say(steps) {
+// queue: wait for what's playing instead of cutting it off.
+export async function say(steps, { queue = false } = {}) {
   const s = getSettings();
   if (!s.callerEnabled) return;
   const list = steps.map((x) => (typeof x === "string" ? { clip: x, pause: 0 } : x)).filter((x) => x && x.clip);
   if (!list.length) return;
   const c = ensureContext();
   if (!c) return;
-  stop();
+  if (!queue) stop();
   const mine = token;
   const loaded = await Promise.all(list.map((x) => load(x.clip)));
   if (mine !== token) return; // something newer started
@@ -166,7 +169,7 @@ export async function say(steps) {
     }
   }
 
-  let t = c.currentTime + 0.04;
+  let t = Math.max(c.currentTime + 0.04, queue ? busyUntil : 0);
   loaded.forEach((clip, i) => {
     if (!clip) return;
     const src = c.createBufferSource();
@@ -179,6 +182,34 @@ export async function say(steps) {
     playing.push(src);
     t += clip.duration + 0.04 + (list[i].pause || 0);
   });
+  busyUntil = t;
+}
+
+// Fetch clips ahead of time, so the first call isn't late.
+export async function warm(paths) {
+  if (!getSettings().callerEnabled) return;
+  for (const p of paths) await load(p);
+}
+
+// Two soft notes: "have a look at this one".
+function chime() {
+  if (!getSettings().callerEnabled) return;
+  const c = ensureContext();
+  if (!c || c.state !== "running") return;
+  let t = Math.max(c.currentTime + 0.05, busyUntil);
+  for (const f of [660, 495]) {
+    const o = c.createOscillator();
+    const g = c.createGain();
+    o.frequency.value = f;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.35, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+    o.connect(g).connect(gain);
+    o.start(t);
+    o.stop(t + 0.26);
+    t += 0.17;
+  }
+  busyUntil = t + 0.1;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +220,19 @@ export function announceLegStart(starterName, { nemesis = false } = {}) {
   if (nemesis) return say([clips.nemesisGameOn]);
   const name = clips.name(starterName);
   return say(name ? [name, clips.throwFirst] : [clips.gameOn]);
+}
+
+// One dart, as the camera reads it: just its points. A treble 20 is "sixty".
+// check: add a chime, when it isn't certain. value null: just the chime.
+let line = Promise.resolve(); // several darts can land at once: keep them in order
+export function announceDart(value, { check = false } = {}) {
+  const mine = token;
+  line = line.then(async () => {
+    if (mine !== token) return; // the visit has been called since
+    if (value !== null) await say([{ clip: value > 0 ? clips.number(value) : clips.noScore, pause: 0.12 }], { queue: true });
+    if (check) chime();
+  });
+  return line;
 }
 
 // outcome: the scored visit. next: the player up next and their position.

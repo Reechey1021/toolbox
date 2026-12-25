@@ -182,6 +182,14 @@ function matches(img, H) {
   return good / all;
 }
 
+// How well four points fit the picture as they are, 0 to 1.
+export function matchScore(img, taps) {
+  const H = fitHomography(TAPS.map((t) => cornerMm(t.corner)), taps);
+  if (!H) return 0;
+  img.white = img.white || 235;
+  return matches(img, H);
+}
+
 // Slide four rough points until the board's pattern fits. Returns { taps, score }.
 export function snap(img, taps) {
   const corners = TAPS.map((t) => cornerMm(t.corner));
