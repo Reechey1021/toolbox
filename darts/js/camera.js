@@ -4,29 +4,30 @@
 //
 //   1. start the camera     2. tap four points     3. throw
 //
-// While playing it watches a tiny copy of the picture for movement. When
-// something changed and the picture has settled, it finds the board again (so
-// the phone can be nudged), then compares full-size pictures from before and
-// after (engine/vision.js) to find the dart.
+// This file watches a tiny copy of the picture for changes and does everything
+// you see and hear. When something has changed it takes a full-size picture and
+// hands it to a background worker (engine/watcher.js), which works out what
+// happened. Watching never stops for the measuring, so quick darts aren't lost.
 
-import { calibrate, realign, shift, findDart, dartMask, apply, cornerMm, TAPS } from "./engine/vision.js";
+import { calibrate, snap, region, fitHomography, apply, cornerMm, TAPS } from "./engine/vision.js";
+import { createWatcher } from "./engine/watcher.js";
 import { makeDart, MISS, dartLabel, dartCode } from "./engine/board.js";
 import { say, unlock, clips } from "./services/caller.js";
 import { keepAwake } from "./services/device.js";
 
 const $ = (id) => document.getElementById(id);
-const root = $("cam"), video = $("video"), view = $("view"), loupe = $("loupe"), stage = $("stage");
+const root = $("cam"), video = $("video"), view = $("view"), stage = $("stage");
 const vctx = view.getContext("2d");
 
-const BUILD = 3; // shown at the top of the page: bump it with every update
+const BUILD = 4; // shown at the top of the page: bump it with every update
 const SAVED = "reech-darts-camera-v1";
 const WORK = 1200; // long side of the picture used for finding darts
-const LOOK_MS = 90; // how often to look for movement
-const SETTLE_MS = 380; // still for this long before measuring
+const LOOK_MS = 45; // how often to look for movement
+const SETTLE_MS = 170; // still for this long before measuring
+const RUSH_MS = 900; // still not settled after this: measure anyway, but only trust clear answers
+const AGAIN_MS = 450; // wait before a second look at something it couldn't read
 const BLOCKED_MS = 1500; // carry on after a big change has sat still this long
-const SAG_MS = 1300; // a dart that moves this soon after landing is the same dart
-const DART_MM2 = 350; // a dart changes at least this much of the picture
-const MAX_SHOTS = 60;
+const MAX_SHOTS = 80;
 
 let taps = []; // full camera picture, px
 let frozen = null; // canvas of the still used to calibrate
@@ -35,12 +36,8 @@ let crop = null; // { x, y, w, h, k } board area of the full picture, and its sc
 let cal = null; // calibration on the cropped picture
 let timer = 0;
 
-// Pictures are kept with the calibration they were taken at: { img, cal }.
-let empty = null, last = null; // the board with no darts, and as last seen
-let darts = []; // { dart, sure, why, mm, tip, tail, area, guess, byHand }
-let pulling = false; // darts are coming out
+let darts = []; // { id, dart, sure, why, tip, tail, guess, byHand, shot }
 let arming = false; // waiting for stillness, then taking the board as clear
-let blockedAt = 0, landedAt = 0, misses = 0;
 let visits = 0;
 let shots = []; // pictures and answers, for tuning
 
@@ -103,9 +100,9 @@ function speak(text, volume = 1) {
 const total = () => darts.reduce((s, d) => s + (d.dart?.value || 0), 0);
 let callId = 0;
 
-async function callOut(entry) {
+async function callOut(entries) {
   const id = ++callId;
-  await speak(!entry.dart ? "Didn't catch that one" : entry.sure ? spoken(entry.dart) : `${spoken(entry.dart)}? Please check`);
+  await speak(entries.map((d) => (!d.dart ? "Didn't catch that one" : d.sure ? spoken(d.dart) : `${spoken(d.dart)}? Please check`)).join(", "));
   if (id === callId && darts.length === 3 && darts.every((d) => d.dart)) callTotal();
 }
 const callTotal = () => say([total() ? clips.number(total()) : clips.noScore]);
@@ -137,12 +134,24 @@ async function start() {
     return;
   }
   keepAwake(true);
-  const old = load();
   step("aim");
-  if (old && old.w === video.videoWidth && old.h === video.videoHeight) {
-    status("Is the phone in the same place as last time?");
-    actions(["Same place", () => (freeze(), (taps = old.taps), fit())], ["It moved", aim, "primary"]);
-  } else aim();
+  status("Looking for the board…");
+  actions(["Take the picture", takePicture, "primary"]);
+  await new Promise((r) => setTimeout(r, 700)); // let the exposure settle
+  if (root.dataset.step !== "aim" || frozen) return;
+  if (!useLast()) aim();
+}
+
+// If the board is about where it was last time, find it without any tapping.
+function useLast() {
+  const old = load();
+  if (!old || old.w !== video.videoWidth || old.h !== video.videoHeight) return false;
+  freeze();
+  const found = snap(pixels(frozen), old.taps);
+  if (found.score < 0.88) return (frozen = null), false;
+  taps = found.taps;
+  fit(true);
+  return true;
 }
 
 function load() {
@@ -158,10 +167,18 @@ function aim() {
   clearInterval(timer);
   frozen = null;
   taps = [];
-  clearView();
+  sizeView();
   step("aim");
   status("Get the whole board in view with some space to its right, where the flights will be. Then take the picture.");
-  actions(["Take the picture", () => (freeze(), askTap()), "primary"]);
+  $("note").textContent = "";
+  actions(["Take the picture", takePicture, "primary"]);
+}
+
+function takePicture() {
+  if (useLast()) return;
+  freeze();
+  taps = [];
+  askTap();
 }
 
 function freeze() {
@@ -171,12 +188,9 @@ function freeze() {
 
 // ---------------------------------------------------------------- calibrating
 
-function sizeView() {
-  view.width = video.videoWidth || 3;
-  view.height = video.videoHeight || 4;
-}
-function clearView() {
-  sizeView();
+function sizeView(w = video.videoWidth || 3, h = video.videoHeight || 4) {
+  view.width = w;
+  view.height = h;
 }
 // The video is letterboxed inside the stage when the screen is short.
 function place() {
@@ -188,18 +202,21 @@ function place() {
 function askTap() {
   step("tap");
   drawTaps();
-  if (taps.length === 4) return fit();
+  if (taps.length === 4) {
+    taps = snap(pixels(frozen), taps).taps;
+    return fit();
+  }
   const [a, b] = TAPS[taps.length].between;
-  status(`${taps.length + 1} of 4. Touch where ${a} and ${b} meet, on the outside edge of the double ring. Slide to line it up, then let go.`);
+  status(`${taps.length + 1} of 4. Tap where ${a} and ${b} meet, on the outside edge of the double ring. Roughly is fine, it snaps to the wires.`);
   actions(...(taps.length ? [["Undo last point", () => (taps.pop(), askTap())]] : []), ["New picture", aim]);
 }
 
-function drawTaps(live = null) {
+function drawTaps() {
   sizeView();
   place();
   vctx.drawImage(frozen, 0, 0);
-  const r = view.width / 90;
-  [...taps, ...(live ? [live] : [])].forEach(([x, y]) => {
+  const r = view.width / 80;
+  for (const [x, y] of taps) {
     vctx.lineWidth = r / 3;
     vctx.strokeStyle = "#0e2632";
     vctx.fillStyle = "#e8b04e";
@@ -207,55 +224,91 @@ function drawTaps(live = null) {
     vctx.arc(x, y, r, 0, 7);
     vctx.fill();
     vctx.stroke();
-  });
+  }
 }
 
-function drawLoupe([x, y]) {
-  const c = loupe.getContext("2d"), s = loupe.width, span = view.width / 9;
-  c.imageSmoothingEnabled = false;
-  c.fillStyle = "#0e2632";
-  c.fillRect(0, 0, s, s);
-  c.drawImage(frozen, x - span / 2, y - span / 2, span, span, 0, 0, s, s);
-  for (const [w, col] of [[6, "#0e2632"], [2, "#fcf0d6"]]) {
-    c.lineWidth = w;
-    c.strokeStyle = col;
-    c.beginPath();
-    c.moveTo(s / 2, s / 2 - 34);
-    c.lineTo(s / 2, s / 2 + 34);
-    c.moveTo(s / 2 - 34, s / 2);
-    c.lineTo(s / 2 + 34, s / 2);
-    c.stroke();
+// ------------------------------------------------ fine-tuning, one point at a time
+
+let tuning = 0; // which point
+let untuned = null; // where the points were, for Cancel
+const ZOOM = 9; // how much bigger than the whole picture
+const GENTLE = 0.45; // the picture moves this much of what your finger does
+
+function fineTune(i = 0) {
+  tuning = i;
+  step("tune");
+  drawTune();
+  const [a, b] = TAPS[i].between;
+  status(`Point ${i + 1} of 4: ${a} and ${b}. Drag anywhere until the cross sits where they meet, on the outside edge of the ring.`);
+  const done = () => fit();
+  actions(...(i ? [["Back", () => fineTune(i - 1)]] : [["Cancel", () => ((taps = untuned), done())]]), i < 3 ? ["Next point", () => fineTune(i + 1), "primary"] : ["Done", done, "primary"]);
+}
+
+function drawTune() {
+  const W = Math.round(video.videoWidth * 0.75), H = Math.round(video.videoHeight * 0.75);
+  sizeView(W, H);
+  place();
+  const [x, y] = taps[tuning], span = video.videoWidth / ZOOM, k = W / span;
+  vctx.fillStyle = "#0a2d40";
+  vctx.fillRect(0, 0, W, H);
+  vctx.save();
+  vctx.translate(W / 2, H / 2);
+  vctx.scale(k, k);
+  vctx.translate(-x, -y);
+  vctx.drawImage(frozen, 0, 0);
+  // The board as these four points have it.
+  const M = fitHomography(TAPS.map((t) => cornerMm(t.corner)), taps);
+  if (M) {
+    vctx.lineWidth = 1.6 / k;
+    vctx.strokeStyle = "rgba(0, 255, 255, 0.8)";
+    vctx.beginPath();
+    for (let a = 0; a <= 360; a += 1.5) vctx.lineTo(...apply(M, [170 * Math.sin((a * Math.PI) / 180), -170 * Math.cos((a * Math.PI) / 180)]));
+    for (let i = 0; i < 20; i++) {
+      vctx.moveTo(...apply(M, cornerMm(i, 100)));
+      vctx.lineTo(...apply(M, cornerMm(i, 170)));
+    }
+    vctx.stroke();
   }
-  loupe.dataset.side = x < view.width / 2 ? "right" : "left";
-  loupe.hidden = false;
+  vctx.restore();
+  for (const [w, col] of [[W / 110, "#0e2632"], [W / 330, "#fcf0d6"]]) {
+    vctx.lineWidth = w;
+    vctx.strokeStyle = col;
+    vctx.beginPath();
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      vctx.moveTo(W / 2 + (dx * W) / 60, H / 2 + (dy * W) / 60);
+      vctx.lineTo(W / 2 + (dx * W) / 9, H / 2 + (dy * W) / 9);
+    }
+    vctx.stroke();
+  }
 }
 
 function pointer(e) {
   const r = view.getBoundingClientRect();
   return [((e.clientX - r.left) / r.width) * view.width, ((e.clientY - r.top) / r.height) * view.height];
 }
-let dragging = false;
+let from = null; // where the finger was
 view.addEventListener("pointerdown", (e) => {
-  if (root.dataset.step !== "tap" || taps.length > 3) return;
-  dragging = true;
+  from = [e.clientX, e.clientY];
   view.setPointerCapture(e.pointerId);
-  drawTaps(pointer(e));
-  drawLoupe(pointer(e));
 });
 view.addEventListener("pointermove", (e) => {
-  if (!dragging) return;
-  drawTaps(pointer(e));
-  drawLoupe(pointer(e));
+  if (!from || root.dataset.step !== "tune") return;
+  const k = (video.videoWidth / ZOOM / view.getBoundingClientRect().width) * GENTLE;
+  taps[tuning] = [taps[tuning][0] - (e.clientX - from[0]) * k, taps[tuning][1] - (e.clientY - from[1]) * k];
+  from = [e.clientX, e.clientY];
+  drawTune();
 });
-const drop = (e) => {
-  if (!dragging) return;
-  dragging = false;
-  loupe.hidden = true;
-  if (e.type === "pointerup") taps.push(pointer(e));
-  askTap();
-};
-view.addEventListener("pointerup", drop);
-view.addEventListener("pointercancel", drop);
+view.addEventListener("pointerup", (e) => {
+  if (from && root.dataset.step === "tap" && taps.length < 4) {
+    taps.push(pointer(e));
+    askTap();
+  }
+  from = null;
+});
+view.addEventListener("pointercancel", () => (from = null));
+// Stop the phone selecting the picture or opening its menu under a resting finger.
+for (const t of ["touchstart", "touchmove"]) stage.addEventListener(t, (e) => e.preventDefault(), { passive: false });
+for (const t of ["contextmenu", "selectstart", "dragstart"]) stage.addEventListener(t, (e) => e.preventDefault());
 
 function grab(source = video) {
   const c = canvas(crop.w * crop.k, crop.h * crop.k);
@@ -263,13 +316,14 @@ function grab(source = video) {
   return c;
 }
 
-function fit() {
+function fit(byItself = false) {
   const W = frozen.width, H = frozen.height;
   full = calibrate(pixels(frozen), taps);
   const redo = (msg) => {
     status(msg, "bad");
     actions(["Tap again", () => ((taps = []), askTap()), "primary"], ["New picture", aim]);
   };
+  taps = taps.map((p) => [...p]);
   if (!full || !full.H.every(Number.isFinite)) return redo("Those points don't make a board. Try again, in order.");
 
   // Keep the board, plus the room darts take up in front of it.
@@ -296,11 +350,27 @@ function fit() {
   place();
   vctx.drawImage(frozen, 0, 0);
   drawBoard();
-  if (cal.sharpened) status("Do the lines sit on your board's wires?");
-  else status("The lines don't match the red and green rings. One of the four points was probably in the wrong place, so tap again.", "warn");
-  actions(["Tap again", () => ((taps = []), askTap())], ["Looks right", play, "primary"]);
+  labelTop();
+  if (cal.sharpened) status(byItself ? "Found your board. Do the lines sit on the wires, with 20 at the top?" : "Do the lines sit on the wires, with 20 at the top?");
+  else status("The lines don't match the red and green rings. Fine-tune the points, or tap again.", "warn");
+  actions(["Tap again", () => ((taps = []), askTap())], ["Fine-tune", () => ((untuned = taps.map((p) => [...p])), fineTune())], ["Looks right", play, "primary"]);
   $("note").textContent = `Camera is about ${Math.round(Math.hypot(...cal.cameraMm) / 10)} cm from the bull, ${Math.round(cal.angle)}° off straight on.`;
+  taps = TAPS.map((t) => apply(full.H, cornerMm(t.corner)));
   remember();
+}
+
+// Mark the 20, so a board found the wrong way round is obvious.
+function labelTop() {
+  const [x, y] = toFull(apply(cal.H, [0, -188]));
+  const size = view.width / 24;
+  vctx.font = `800 ${size}px -apple-system, system-ui, sans-serif`;
+  vctx.textAlign = "center";
+  vctx.textBaseline = "middle";
+  vctx.lineWidth = size / 4;
+  vctx.strokeStyle = "#0e2632";
+  vctx.fillStyle = "#00ffff";
+  vctx.strokeText("20", x, y);
+  vctx.fillText("20", x, y);
 }
 
 function remember() {
@@ -332,19 +402,68 @@ function drawBoard() {
   vctx.stroke();
 }
 
+// ---------------------------------------------------------------- the background worker
+
+let worker = null, handler = null;
+
+function engine() {
+  if (handler) return;
+  const inPage = () => {
+    // No worker in this browser: do the same work on the page.
+    const w = createWatcher();
+    handler = (m) =>
+      setTimeout(() => {
+        const t = performance.now();
+        const r = m.type === "setup" ? (w.setup(m.img, m.taps, m.lens), { kind: "set" }) : m.type === "clear" ? w.clear(m.img) : m.type === "look" ? w.look(m.img, m) : (w.forget(m.dart), null);
+        if (r) heard({ ...r, id: m.id, took: performance.now() - t });
+      });
+  };
+  try {
+    worker = new Worker(new URL("./cameraWorker.js", import.meta.url), { type: "module" });
+    worker.onmessage = (e) => heard(e.data);
+    worker.onerror = () => {
+      worker = null;
+      inPage();
+      play();
+    };
+    handler = (m) => worker.postMessage(m, m.img ? [m.img.data.buffer] : []);
+  } catch {
+    inPage();
+  }
+}
+
+let nextId = 1;
+const waiting = new Map(); // id -> { type, at, g, shot, changedAt }
+
+function send(type, extra = {}, note = {}) {
+  const id = nextId++;
+  const picture = grab();
+  const { data, width, height } = pixels(picture);
+  waiting.set(id, { type, at: performance.now(), epoch, shot: photo(picture), ...note });
+  handler({ type, id, img: { data, width, height }, ...extra });
+}
+
 // ---------------------------------------------------------------- playing
 
 const small = canvas(1, 1);
-let was = null, seen = null, stillSince = 0;
+let inside = null; // which pixels of the small picture matter
+let was = [], seen = null, stillSince = 0, changedAt = 0, rushedAt = 0;
+let retry = null; // { at, g, waited, again }: look again at this time, unless the picture changes first
+let epoch = 0; // answers from before the last "Next visit" are ignored
+let misses = 0;
 
 function look() {
   const c = small.getContext("2d", { willReadFrequently: true });
   c.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, small.width, small.height);
   const p = c.getImageData(0, 0, small.width, small.height).data;
   const g = new Float32Array(p.length / 4);
-  let sum = 0;
-  for (let i = 0; i < g.length; i++) sum += g[i] = p[i * 4] * 0.3 + p[i * 4 + 1] * 0.59 + p[i * 4 + 2] * 0.11;
-  const k = 110 / Math.max(1, sum / g.length); // ignore overall brightness
+  let sum = 0, n = 0;
+  for (let i = 0; i < g.length; i++) {
+    if (!inside[i]) continue;
+    sum += g[i] = p[i * 4] * 0.3 + p[i * 4 + 1] * 0.59 + p[i * 4 + 2] * 0.11;
+    n++;
+  }
+  const k = 110 / Math.max(1, sum / n); // ignore overall brightness
   for (let i = 0; i < g.length; i++) g[i] *= k;
   return g;
 }
@@ -359,24 +478,35 @@ function play() {
   step("play");
   small.width = 200;
   small.height = Math.round((200 * crop.h) / crop.w);
-  was = seen = look();
+  // Only watch the board and the space darts stick out into.
+  const area = region(cal);
+  inside = new Uint8Array(small.width * small.height);
+  for (let y = 0; y < small.height; y++) for (let x = 0; x < small.width; x++) inside[y * small.width + x] = area[Math.min(cal.height - 1, Math.round(((y + 0.5) / small.height) * cal.height)) * cal.width + Math.min(cal.width - 1, Math.round(((x + 0.5) / small.width) * cal.width))];
+
+  engine();
+  waiting.clear();
+  const { data, width, height } = pixels(grab(frozen));
+  handler({ type: "setup", id: nextId++, img: { data, width, height }, taps: TAPS.map((t) => apply(cal.H, cornerMm(t.corner))), lens: cal.lens });
+  seen = look();
+  was = [seen, seen, seen];
   shots = [];
-  arm("Hold still…");
   playActions();
+  arm("Hold still…");
   clearInterval(timer);
   timer = setInterval(tick, LOOK_MS);
 }
 
 function playActions() {
-  actions(["Next visit", () => nextVisit(true)], ["Recalibrate", aim], [`Share test (${visits})`, share]);
+  actions(["Next visit", nextVisit], ["Recalibrate", aim], [`Share test (${visits})`, share]);
 }
 
 // Start a visit: once the picture is still, whatever is there is a clear board.
 function arm(message) {
+  epoch++;
   darts = [];
-  pulling = false;
-  blockedAt = 0;
   arming = true;
+  changedAt = rushedAt = 0;
+  retry = null;
   stillSince = performance.now();
   render();
   status(message);
@@ -385,157 +515,146 @@ function arm(message) {
 function tick() {
   if (video.readyState < 2 || document.hidden || $("picker").open) return;
   const now = performance.now(), g = look();
-  if (moved(g, was, 16) > 5) stillSince = now;
-  was = g;
-  if (now - stillSince < SETTLE_MS) return;
+  if (moved(g, was[0], 14) > 4) stillSince = now;
+  was = [was[1], was[2], g];
+  const still = now - stillSince >= SETTLE_MS;
+
   if (arming) {
+    if (!still || now - stillSince < 300) return;
+    arming = false;
     seen = g;
-    return clearBoard();
+    return send("clear");
   }
-  const waited = blockedAt && now - blockedAt > BLOCKED_MS;
-  if (!waited && moved(g, seen, 13) < 6) return;
-  seen = g;
-  measure(waited);
-}
-
-function clearBoard() {
-  arming = false;
-  const shot = grab(), img = pixels(shot);
-  const found = follow(img);
-  if (!found.found && cal.sharpened) {
-    arming = true;
-    stillSince = performance.now();
-    if (++misses > 4) status("I can't make out the board. Is it lit, and is the phone still pointing at it?", "warn");
+  if (moved(g, seen, 13) < 6) {
+    changedAt = 0;
+    retry = null;
     return;
   }
-  misses = 0;
-  empty = last = { img, cal };
-  keepShot("empty", shot, { moved: found.by, found: found.found });
-  render();
-  status("Ready. Throw your first dart.");
+  changedAt = changedAt || now;
+  if (waiting.size > 2) return; // it's catching up; this change will still be here
+
+  if (still) {
+    if (retry && moved(g, retry.g, 13) >= 6) retry = null; // it changed: that's a fresh look
+    if (retry && now < retry.at) return;
+    const extra = { at: now, waited: Boolean(retry?.waited), again: Boolean(retry?.again) };
+    const note = { changedAt, before: seen, g };
+    retry = null;
+    seen = g;
+    return send("look", extra, note);
+  }
+  // Something keeps moving (you, a curtain, the light). Don't wait forever.
+  if (now - changedAt > RUSH_MS && now - rushedAt > 500) {
+    rushedAt = now;
+    send("look", { at: now, rushed: true }, { changedAt, g, rushed: true });
+  }
 }
 
-// Find the board in this picture and move everything along with it.
-function follow(img) {
-  const to = realign(img, cal);
-  if (to.found && to.by > 0.4) {
-    for (const d of darts) {
-      if (!d.tip) continue;
-      d.tip = apply(to.cal.H, apply(cal.Hinv, d.tip));
-      d.tail = apply(to.cal.H, apply(cal.Hinv, d.tail));
-    }
-    cal = to.cal;
+function heard(m) {
+  if (m.kind === "set") return;
+  const ask = waiting.get(m.id);
+  waiting.delete(m.id);
+  if (m.kind === "error") {
+    console.error(m.message);
+    return status("Something went wrong while measuring. Press Next visit to carry on.", "bad");
+  }
+  if (!ask || ask.epoch !== epoch) return;
+  if (m.cal) {
+    cal = { ...cal, ...m.cal };
     taps = TAPS.map((t) => toFull(apply(cal.H, cornerMm(t.corner))));
-    remember();
   }
-  return to;
-}
-const lined = (o) => (o.cal === cal ? o.img : shift(o.img, o.cal, cal));
-
-// Your darts are all the same length, so clear readings teach it what to expect
-// when a tip is hidden.
-let lengths = [];
-function usualLength() {
-  if (lengths.length < 2) return 0;
-  return [...lengths].sort((a, b) => a - b)[lengths.length >> 1];
-}
-
-function measure(waited) {
-  const shot = grab(), img = pixels(shot);
-  const nudge = follow(img);
-  if (!nudge.found && cal.sharpened) {
-    // Can't see the rings: someone's in the way, or it's gone dark. Don't guess,
-    // and don't forget what the board looked like. Keep trying.
-    if (waited) keepShot("lost", shot, {});
-    blockedAt = performance.now();
-    return status(waited ? "I can't make out the board. Is it lit, and is the phone still pointing at it?" : "Finding the board…", waited ? "warn" : "");
+  for (const d of m.darts || []) {
+    const mine = darts.find((x) => x.id === d.id);
+    if (mine) (mine.tip = d.tip), (mine.tail = d.tail);
   }
-  const info = { moved: nudge.by, found: nudge.found };
-  const here = { img, cal };
-  const clear = lined(empty), before = lined(last);
-  const px2 = cal.pxPerMm ** 2;
-  const mask = dartMask(clear, before, cal);
-  const had = darts.length || pulling ? mask.area : 0;
-  const now = dartMask(clear, img, cal).area;
+  const info = { moved: m.moved, found: m.found, grew: m.grew, left: m.left, took: Math.round(m.took), rushed: ask.rushed || undefined, delay: ask.changedAt ? Math.round(performance.now() - ask.changedAt) : undefined };
+  const keep = (kind, more = {}) => keepShot(kind, ask.shot, { ...info, ...more });
+  // Not dealt with yet: go back to comparing with the picture before it.
+  const later = (ms, more) => {
+    if (ask.rushed) return;
+    seen = ask.before;
+    retry = { at: performance.now() + ms, g: ask.g, ...more };
+  };
 
-  if (darts.length || pulling) {
-    if (now < had * 0.3 || now < 120 * px2) {
-      keepShot("cleared", shot, info);
-      return nextVisit(false);
-    }
-    if (pulling || now < had * 0.75) {
-      pulling = true;
-      last = here;
-      return status("Taking the darts out…");
-    }
-  }
-
-  const hit = findDart(before, img, cal, darts.length ? mask.mask : null, darts, usualLength());
-  const grew = now - had;
-  Object.assign(info, { kind2: hit.kind, area: hit.area, grew: grew / px2 });
-
-  if (hit.kind === "big") {
-    if (!waited) {
-      blockedAt = blockedAt || performance.now();
+  switch (m.kind) {
+    case "clear":
+      misses = 0;
+      keep("empty");
+      remember();
+      render();
+      return status("Ready. Throw your first dart.");
+    case "lost":
+      // Can't see the rings: someone's in the way, or it's gone dark.
+      if (ask.type === "clear") arming = true;
+      else later(500);
+      if (++misses === 6) keep("lost");
+      return status(misses > 5 ? "I can't make out the board. Is it lit, and is the phone still pointing at it?" : "Finding the board…", misses > 5 ? "warn" : "");
+    case "blocked":
+      later(BLOCKED_MS, { waited: true });
       return status("Something's in front of the board. I'll carry on when it clears.", "warn");
-    }
-    // It's not going away, so it's the new normal.
-    blockedAt = 0;
-    last = here;
-    if (!darts.length) empty = here;
-    keepShot("blocked", shot, info);
-    return status(darts.length ? "Carrying on. Next dart." : "Ready. Throw your first dart.");
+    case "carryon":
+      keep("blocked");
+      return status(darts.length ? "Carrying on. Next dart." : "Ready. Throw your first dart.");
+    case "unsettled":
+      return later(AGAIN_MS, { again: true });
+    case "ignored":
+      keep("ignored");
+      return render();
+    case "pulling":
+      changedAt = 0;
+      later(600, { again: true }); // keep checking until they're all out
+      return status("Taking the darts out…");
+    case "cleared":
+      keep("cleared");
+      return finish("Next visit, throw away.");
+    case "darts":
+      if (ask.rushed) seen = ask.g;
+      changedAt = 0;
+      return landed(m, keep);
   }
-  blockedAt = 0;
-
-  // A "miss" with hardly anything new in the picture is a flicker, not a dart.
-  const flicker = hit.kind === "dart" && hit.dart.seg === 0 && grew < DART_MM2 * px2;
-  if (flicker || (hit.kind === "none" && grew < DART_MM2 * px2)) {
-    keepShot("ignored", shot, info); // light, a wobble, someone's shadow
-    last = here;
-    if (!darts.length) empty = here;
-    return;
-  }
-
-  // A dart that's only sagged isn't a new one. That happens straight after it
-  // lands; another throw takes longer, even one right beside it.
-  const typical = darts.reduce((s, d) => s + (d.area || 0), 0) / (darts.length || 1);
-  const same = hit.kind === "dart" && grew < typical * 0.3 && performance.now() - landedAt < SAG_MS ? darts.find((d) => d.mm && Math.hypot(d.mm[0] - hit.mm[0], d.mm[1] - hit.mm[1]) < 14) : null;
-  last = here;
-  if (same) {
-    keepShot("settled", shot, { ...info, guess: dartCode(hit.dart) });
-    return;
-  }
-
-  const entry =
-    hit.kind === "dart"
-      ? { dart: hit.dart, sure: hit.sure, why: hit.why, mm: hit.mm, tip: hit.tip, tail: hit.tail, area: grew, guess: dartCode(hit.dart) }
-      : { dart: null, sure: false, why: ["couldn't read it"], area: grew, guess: null };
-  if (darts.length >= 3) {
-    // Four can't be right: drop the one most likely to be a false alarm.
-    const wrong = darts.findIndex((d) => !d.byHand && (!d.dart || d.dart.seg === 0));
-    const doubt = wrong >= 0 ? wrong : darts.findIndex((d) => !d.byHand && !d.sure);
-    if (doubt < 0) return status("That's three darts. Take them out, or press Next visit.");
-    const [gone] = darts.splice(doubt, 1);
-    if (gone.shot) gone.shot.answer = "dropped";
-  }
-  darts.push(entry);
-  if (entry.sure && hit.length > 110) lengths = [...lengths, hit.length].slice(-15);
-  landedAt = performance.now();
-  entry.shot = keepShot("dart", shot, { ...info, guess: entry.guess, sure: entry.sure, why: entry.why, tip: hit.tip, tail: hit.tail, mm: hit.mm, wire: hit.wire, length: hit.length, share: hit.share, slim: hit.slim });
-  render();
-  status(
-    !entry.dart ? "A dart landed but I couldn't read it. Tap the box to enter it." : entry.sure ? (darts.length === 3 ? "Take your darts out when you're ready." : "Got it. Next dart.") : `Not certain: ${entry.why.join(", ")}. Tap the box if it's wrong.`,
-    entry.sure ? "" : "warn"
-  );
-  callOut(entry);
 }
 
-function nextVisit(byHand) {
+function landed(m, keep) {
+  const fresh = m.fresh.map((d) => ({ id: d.id, dart: d.dart, sure: d.sure, why: d.why, tip: d.tip, tail: d.tail, guess: dartCode(d.dart), seen: { mm: d.mm, wire: d.wire, length: d.length, slim: d.slim } }));
+  for (let i = 0; i < m.unread; i++) fresh.push({ dart: null, sure: false, why: ["couldn't read it"], guess: null });
+  const added = [];
+  for (const entry of fresh) {
+    if (darts.length >= 3) {
+      // Four can't be right: drop the one most likely to be a false alarm.
+      const wrong = darts.findIndex((d) => !d.byHand && !added.includes(d) && (!d.dart || d.dart.seg === 0));
+      const doubt = wrong >= 0 ? wrong : darts.findIndex((d) => !d.byHand && !added.includes(d) && !d.sure);
+      if (doubt < 0) {
+        if (!added.length) status("That's three darts. Take them out, or press Next visit.");
+        continue;
+      }
+      const [gone] = darts.splice(doubt, 1);
+      if (gone.shot) gone.shot.answer = "dropped";
+    }
+    darts.push(entry);
+    added.push(entry);
+    entry.shot = keep("dart", { guess: entry.guess, sure: entry.sure, why: entry.why, tip: entry.tip, tail: entry.tail, ...entry.seen, together: fresh.length });
+  }
+  render();
+  if (!added.length) return;
+  const doubtful = added.find((d) => !d.sure);
+  if (added.some((d) => !d.dart)) status("A dart landed but I couldn't read it. Tap the box to enter it.", "warn");
+  else if (doubtful) status(`Not certain: ${doubtful.why.join(", ")}. Tap the box if it's wrong.`, "warn");
+  else status(darts.length === 3 ? "Take your darts out when you're ready." : "Got it. Next dart.");
+  callOut(added);
+}
+
+function finish(message) {
   const had = darts.length, score = total();
   if (had) visits++;
+  darts = [];
+  render();
   playActions();
-  arm(had ? `That was ${score}. Next visit…` : byHand ? "Hold still…" : "Next visit…");
+  status(had ? `That was ${score}. ${message}` : "Ready. Throw your first dart.");
+}
+
+function nextVisit() {
+  const had = darts.length;
+  finish("Next visit…");
+  arm(had ? $("status").textContent : "Hold still…");
 }
 
 function render() {
@@ -606,15 +725,16 @@ function choose(dart) {
   const old = darts[picking];
   darts[picking] = { ...(old || {}), dart, sure: true, why: [], byHand: true };
   if (old?.shot) old.shot.answer = dartCode(dart);
-  else darts[picking].shot = keepShot("missed", grab(), { answer: dartCode(dart) });
+  else darts[picking].shot = keepShot("missed", photo(grab()), { answer: dartCode(dart) });
   render();
   status("Corrected.");
-  callOut(darts[picking]);
+  callOut([darts[picking]]);
 }
 function remove() {
   $("picker").close();
   const [old] = darts.splice(picking, 1);
   if (old?.shot) old.shot.answer = "none";
+  if (old?.id) handler({ type: "forget", dart: old.id });
   render();
   status("Removed.");
 }
@@ -627,15 +747,34 @@ $("picker").addEventListener("click", (e) => {
 // Every picture it judged, with its guess and your correction, so the detector
 // can be tuned on real throws. Nothing leaves the phone unless you share it.
 function keepShot(kind, picture, info = {}) {
-  const s = { kind, visit: visits, ...info, picture: (picture || grab()).toDataURL("image/jpeg", 0.85) };
+  const s = { kind, visit: visits, at: Math.round(performance.now()), ...info, picture: "" };
+  picture.then((text) => (s.picture = text));
   shots.push(s);
+  // Keep the darts; only the latest few of the pictures where nothing happened.
+  const dull = shots.filter((x) => x.kind === "ignored");
+  if (dull.length > 8) shots.splice(shots.indexOf(dull[0]), 1);
   if (shots.length > MAX_SHOTS) shots.splice(0, shots.length - MAX_SHOTS);
   return s;
 }
+// Squash a picture in the background, then let go of the big one (phones allow
+// a page only so much memory for them).
+function photo(c) {
+  return new Promise((done) =>
+    c.toBlob((blob) => {
+      c.width = c.height = 0;
+      if (!blob) return done("");
+      const r = new FileReader();
+      r.onload = () => done(r.result);
+      r.onerror = () => done("");
+      r.readAsDataURL(blob);
+    }, "image/jpeg", 0.85)
+  );
+}
 
 async function share() {
+  // Nothing slow before navigator.share: iPhones only allow it straight from a tap.
   const { H, rings, angle, cameraMm, sharpened, lens } = cal;
-  const data = { app: "reech-darts-camera", version: 2, build: BUILD, when: new Date().toISOString(), device: navigator.userAgent, camera: [video.videoWidth, video.videoHeight], crop, taps, cal: { H, rings, angle, cameraMm, sharpened, lens }, shots };
+  const data = { app: "reech-darts-camera", version: 3, build: BUILD, when: new Date().toISOString(), device: navigator.userAgent, camera: [video.videoWidth, video.videoHeight], crop, taps, cal: { H, rings, angle, cameraMm, sharpened, lens }, shots };
   const file = new File([JSON.stringify(data)], "darts-camera-test.json", { type: "application/json" });
   if (navigator.canShare?.({ files: [file] })) {
     try {

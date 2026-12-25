@@ -25,20 +25,18 @@
   background: var(--surface);
   touch-action: none;
 }
+/* A finger resting on the picture must never select it or open a menu. */
+.cam,
+.cam * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.cam__stage video { pointer-events: none; }
 .cam[data-step="start"] .cam__stage { display: none; }
 .cam__stage video { display: block; width: 100%; height: auto; max-height: 62dvh; object-fit: contain; }
 #view { position: absolute; inset: 0; width: 100%; height: 100%; }
-#loupe {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  width: 130px;
-  height: 130px;
-  border-radius: 50%;
-  border: 3px solid var(--varden);
-  pointer-events: none;
-}
-#loupe[data-side="right"] { left: auto; right: 10px; }
 .cam__status { font-size: var(--fs-17); font-weight: 600; min-height: 3em; }
 .cam__status[data-tone="bad"] { color: var(--bad); }
 .cam__status[data-tone="warn"] { color: var(--warn); }

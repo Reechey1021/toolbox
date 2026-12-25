@@ -22,7 +22,6 @@
       <div class="cam__stage" id="stage">
         <video id="video" playsinline muted autoplay></video>
         <canvas id="view"></canvas>
-        <canvas id="loupe" width="260" height="260" hidden></canvas>
       </div>
 
       <p class="cam__status" id="status" role="status" aria-live="polite">Fix the phone so it can't move, with the whole board in view and no darts in it.</p>
@@ -45,7 +44,7 @@
     <script type="module">
       // Browsers hold on to old files for a while after an update. This page
       // changes often, so always fetch the latest before starting.
-      const files = ["./js/camera.js", "./js/engine/vision.js", "./js/engine/board.js", "./css/camera.css"];
+      const files = ["./js/camera.js", "./js/cameraWorker.js", "./js/engine/watcher.js", "./js/engine/vision.js", "./js/engine/board.js", "./css/camera.css"];
       await Promise.all(files.map((f) => fetch(f, { cache: "reload" }).catch(() => {})));
       await import("./js/camera.js");
     </script>

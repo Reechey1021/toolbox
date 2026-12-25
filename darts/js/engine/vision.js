@@ -156,6 +156,71 @@ function wireAngle(img, H, i, r) {
   return best && best.s >= 13 ? mid - 6 + ((best.from + best.to) / 2) * 0.1 : null;
 }
 
+// How well the board's pattern (red, green, black, white) matches the picture
+// under a mapping, 0 to 1. Works from far further off than the wire-by-wire fit.
+function matches(img, H) {
+  let good = 0, all = 0;
+  const lum = (p) => {
+    const x = Math.round(p[0]), y = Math.round(p[1]);
+    if (x < 0 || y < 0 || x >= img.width || y >= img.height) return -1;
+    const k = (y * img.width + x) * 4;
+    return Math.max(img.data[k], img.data[k + 1], img.data[k + 2]);
+  };
+  for (let i = 0; i < 20; i++) {
+    const want = i % 2 ? 2 : 1;
+    for (const da of [-7, -3.5, 0, 3.5, 7]) {
+      const at = (r) => apply(H, polar(r, i * 18 + da));
+      for (const r of [98, 103, 162, 168]) (all += 1), (good += ringColour(img, at(r)) === want ? 1 : 0);
+      for (const r of [60, 85, 120, 145]) {
+        const p = at(r), v = lum(p);
+        all += 0.5;
+        if (v >= 0 && !ringColour(img, p) && v > img.white * 0.5 === (i % 2 === 1)) good += 0.5;
+      }
+      for (const r of [178, 184]) (all += 0.5), (good += lum(at(r)) >= 0 && lum(at(r)) < img.white * 0.5 && !ringColour(img, at(r)) ? 0.5 : 0);
+    }
+  }
+  return good / all;
+}
+
+// Slide four rough points until the board's pattern fits. Returns { taps, score }.
+export function snap(img, taps) {
+  const corners = TAPS.map((t) => cornerMm(t.corner));
+  const fit = (p) => fitHomography(corners, p);
+  const size = Math.hypot(taps[0][0] - taps[2][0], taps[0][1] - taps[2][1]);
+  const start = fit(taps);
+  if (!start || size < 40) return { taps, score: 0 };
+  // White level: the brighter half of what's inside the board.
+  const inside = [];
+  for (let i = 0; i < 20; i++) {
+    for (const r of [55, 75, 125, 145]) {
+      const [x, y] = apply(start, polar(r, i * 18)).map(Math.round);
+      if (x >= 0 && y >= 0 && x < img.width && y < img.height) inside.push(Math.max(...[0, 1, 2].map((c) => img.data[(y * img.width + x) * 4 + c])));
+    }
+  }
+  inside.sort((a, b) => a - b);
+  img.white = clamp(inside[(inside.length * 0.8) | 0] || 235, 60, 255);
+  let best = taps.map((p) => [...p]), score = matches(img, start);
+  const attempt = (p) => {
+    const H = fit(p);
+    const s = H ? matches(img, H) : 0;
+    if (s > score + 1e-9) return (best = p), (score = s), true;
+    return false;
+  };
+  for (let step = size * 0.05; step > size * 0.0015; step *= 0.6) {
+    for (let pass = 0; pass < 6; pass++) {
+      let better = false;
+      for (const [dx, dy] of [[step, 0], [-step, 0], [0, step], [0, -step], [step, step], [-step, -step], [step, -step], [-step, step]]) {
+        // the whole board, pairs of points, then one at a time
+        for (const set of [[0, 1, 2, 3], [0, 1], [1, 2], [2, 3], [3, 0], [0], [1], [2], [3]]) {
+          if (attempt(best.map((p, i) => (set.includes(i) ? [p[0] + dx, p[1] + dy] : p)))) better = true;
+        }
+      }
+      if (!better) break;
+    }
+  }
+  return { taps: best, score };
+}
+
 // taps: four [x, y] picture points matching TAPS.
 // Sharpens the fit against the ring colours, then measures where this board's
 // own rings are, because they differ by a few mm between makes (and lenses).
@@ -277,8 +342,10 @@ export function shift(img, from, to) {
   const { width: w, height: h, data: a } = img;
   const out = new Uint8ClampedArray(a.length);
   const M = mul(from.H, to.Hinv);
-  for (let y = 0, j = 0; y < h; y++) {
-    for (let x = 0; x < w; x++, j += 4) {
+  region(to);
+  const [bx0, by0, bx1, by1] = to.box; // nothing outside it is ever looked at
+  for (let y = Math.max(0, by0 - 3); y <= Math.min(h - 1, by1 + 3); y++) {
+    for (let x = Math.max(0, bx0 - 3), j = (y * w + x) * 4; x <= Math.min(w - 1, bx1 + 3); x++, j += 4) {
       const z = M[6] * x + M[7] * y + M[8];
       const sx = clamp((M[0] * x + M[1] * y + M[2]) / z, 0, w - 1.001), sy = clamp((M[3] * x + M[4] * y + M[5]) / z, 0, h - 1.001);
       const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0;
@@ -324,6 +391,8 @@ export function region(cal) {
     });
     if (hi > lo) m.fill(1, y * w + clamp(Math.ceil(lo), 0, w), y * w + clamp(Math.floor(hi) + 1, 0, w));
   }
+  const xs = hull.map((p) => p[0]), ys = hull.map((p) => p[1]);
+  cal.box = [clamp(Math.floor(Math.min(...xs)), 1, w - 2), clamp(Math.floor(Math.min(...ys)), 1, h - 2), clamp(Math.ceil(Math.max(...xs)), 1, w - 2), clamp(Math.ceil(Math.max(...ys)), 1, h - 2)];
   return (cal.area = m);
 }
 
@@ -352,88 +421,108 @@ export function scoreAt(cal, [x, y]) {
 // middle value of a wide area, so a dart can't sway it.
 // Bright and dark parts are measured apart: cameras squash highlights.
 const BRIGHT = 105;
-function lighting(ref, cur, bright) {
+const PATCH = 44;
+function lighting(ref, cur, [bx0, by0, bx1, by1]) {
   const { width: w, height: h, data: a } = ref, b = cur.data;
-  const G = 40, gw = Math.ceil(w / G), gh = Math.ceil(h / G);
-  const raw = [0, 1, 2].map(() => new Float32Array(gw * gh).fill(NaN));
-  for (let gy = 0; gy < gh; gy++) {
-    for (let gx = 0; gx < gw; gx++) {
-      const q = [[], [], []];
-      for (let y = gy * G + 1; y < Math.min(h, gy * G + G); y += 4) {
-        for (let x = gx * G + 1; x < Math.min(w, gx * G + G); x += 4) {
+  const gw = Math.ceil(w / PATCH) + 1, gh = Math.ceil(h / PATCH) + 1;
+  const raw = Array.from({ length: 6 }, () => new Float32Array(gw * gh).fill(NaN)); // dark r g b, bright r g b
+  const q = Array.from({ length: 6 }, () => new Float32Array(128));
+  const n = new Int32Array(6);
+  for (let gy = (by0 / PATCH) | 0; gy * PATCH <= by1; gy++) {
+    for (let gx = (bx0 / PATCH) | 0; gx * PATCH <= bx1; gx++) {
+      n.fill(0);
+      for (let y = gy * PATCH + 2; y < Math.min(h, gy * PATCH + PATCH); y += 5) {
+        for (let x = gx * PATCH + 2; x < Math.min(w, gx * PATCH + PATCH); x += 5) {
           const i = (y * w + x) * 4;
-          for (let c = 0; c < 3; c++) if (bright ? a[i + c] > BRIGHT : a[i + c] > 20 && a[i + c] <= BRIGHT) q[c].push((b[i + c] + 4) / (a[i + c] + 4));
+          for (let c = 0; c < 3; c++) {
+            const v = a[i + c];
+            if (v <= 20) continue;
+            const k = v > BRIGHT ? c + 3 : c;
+            q[k][n[k]++] = (b[i + c] + 4) / (v + 4);
+          }
         }
       }
-      for (let c = 0; c < 3; c++) if (q[c].length >= 12) raw[c][gy * gw + gx] = median(q[c]);
+      for (let k = 0; k < 6; k++) if (n[k] >= 8) raw[k][gy * gw + gx] = q[k].subarray(0, n[k]).sort()[n[k] >> 1];
     }
   }
-  const grid = raw.map((g) => {
-    const all = median([...g].filter((v) => v === v)) || 1;
+  const near = new Float32Array(25);
+  const grids = raw.map((g) => {
+    const known = g.filter((v) => v === v).sort();
+    const all = known.length ? known[known.length >> 1] : 1;
     const o = new Float32Array(g.length);
     for (let y = 0; y < gh; y++) {
       for (let x = 0; x < gw; x++) {
-        const q = [];
-        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
-          const v = y + dy >= 0 && y + dy < gh && x + dx >= 0 && x + dx < gw ? g[(y + dy) * gw + x + dx] : NaN;
-          if (v === v) q.push(v);
+        let m = 0;
+        for (let yy = Math.max(0, y - 2); yy <= Math.min(gh - 1, y + 2); yy++) {
+          for (let xx = Math.max(0, x - 2); xx <= Math.min(gw - 1, x + 2); xx++) {
+            const v = g[yy * gw + xx];
+            if (v === v) near[m++] = v;
+          }
         }
-        o[y * gw + x] = clamp(q.length > 4 ? median(q) : all, 0.4, 2.5);
+        o[y * gw + x] = clamp(m > 4 ? near.subarray(0, m).sort()[m >> 1] : all, 0.4, 2.5);
       }
     }
     return o;
   });
-  return { grid, gw, gh, G };
+  return { grids, gw, gh };
 }
 
 // What changed between two pictures: d is how much (0 to 255), shade marks
 // pixels that only got evenly darker or lighter, as a shadow does.
-function difference(ref, cur, area) {
+function difference(ref, cur, cal, step = 1) {
+  const area = region(cal), box = cal.box;
   const { width: w, height: h, data: a } = ref, b = cur.data;
-  const { grid: dim, gw, gh, G } = lighting(ref, cur, false);
-  const { grid: lit } = lighting(ref, cur, true);
+  const { grids, gw, gh } = lighting(ref, cur, box);
   const d = new Uint8Array(w * h), shade = new Uint8Array(w * h);
-  const gain = [0, 0, 0], gainLit = [0, 0, 0];
-  const at = (g, k, fx, fy) => (g[k] * (1 - fx) + g[k + 1] * fx) * (1 - fy) + (g[k + gw] * (1 - fx) + g[k + gw + 1] * fx) * fy;
-  for (let y = 1; y < h - 1; y++) {
-    const gy = clamp(y / G - 0.5, 0, gh - 1.001), y0 = gy | 0, fy = gy - y0;
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      if (area && !area[i]) continue;
-      if ((x & 3) === 1 || !gain[0]) {
-        const gx = clamp(x / G - 0.5, 0, gw - 1.001), x0 = gx | 0, fx = gx - x0, k = y0 * gw + x0;
-        for (let c = 0; c < 3; c++) (gain[c] = at(dim[c], k, fx, fy)), (gainLit[c] = at(lit[c], k, fx, fy));
-      }
-      const j = i * 4;
-      let m = 0, lo = 9, hi = 0;
-      for (let c = 0; c < 3; c++) {
-        const now = b[j + c], q = j + c, r = w * 4;
-        const g = a[q] > BRIGHT ? gainLit[c] : gain[c];
-        // Anything between a pixel's own neighbours is just an edge that moved a hair.
-        const n = [a[q], a[q - 4], a[q + 4], a[q - r], a[q + r]];
-        let min = n[0], max = n[0];
-        for (let t = 1; t < 5; t++) {
-          if (n[t] < min) min = n[t];
-          if (n[t] > max) max = n[t];
+  const gain = new Float32Array(6);
+  const r = w * 4;
+  for (let y = box[1]; y <= box[3]; y += step) {
+    const gy = clamp(y / PATCH - 0.5, 0, gh - 1.001), y0 = gy | 0, fy = gy - y0;
+    let since = 4;
+    for (let x = box[0], i = y * w + x; x <= box[2]; x++, i++) {
+      if (!area[i]) continue;
+      if (++since > 4) {
+        since = 1;
+        const gx = clamp(x / PATCH - 0.5, 0, gw - 1.001), x0 = gx | 0, fx = gx - x0, k = y0 * gw + x0;
+        const w00 = (1 - fx) * (1 - fy), w01 = fx * (1 - fy), w10 = (1 - fx) * fy, w11 = fx * fy;
+        for (let c = 0; c < 6; c++) {
+          const g = grids[c];
+          gain[c] = g[k] * w00 + g[k + 1] * w01 + g[k + gw] * w10 + g[k + gw + 1] * w11;
         }
-        const bot = Math.min(min * g, 250), top = max * g;
+      }
+      let m = 0, lo = 9, hi = 0;
+      for (let c = 0, q = i * 4; c < 3; c++, q++) {
+        const was = a[q], now = b[q];
+        const g = was > BRIGHT ? gain[c + 3] : gain[c];
+        // Anything between a pixel's own neighbours is just an edge that moved a hair.
+        let min = was, max = was, t = a[q - 4];
+        if (t < min) min = t; else if (t > max) max = t;
+        t = a[q + 4];
+        if (t < min) min = t; else if (t > max) max = t;
+        t = a[q - r];
+        if (t < min) min = t; else if (t > max) max = t;
+        t = a[q + r];
+        if (t < min) min = t; else if (t > max) max = t;
+        let bot = min * g;
+        if (bot > 250) bot = 250;
+        const top = max * g;
         const v = now < bot ? bot - now : now > top ? now - top : 0;
         if (v > m) m = v;
-        const e = (now + 4) / (a[q] * g + 4);
+        const e = (now + 4) / (was * g + 4);
         if (e < lo) lo = e;
         if (e > hi) hi = e;
       }
-      d[i] = Math.min(255, m);
+      d[i] = m > 255 ? 255 : m;
       if (hi - lo < 0.1 && ((lo > 0.38 && hi < 0.97) || (lo > 1.03 && hi < 1.5))) shade[i] = 1;
     }
   }
   return { d, shade };
 }
 
-function blur3(src, w, h) {
+function blur3(src, w, h, [x0, y0, x1, y1]) {
   const out = new Uint8Array(src.length);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1, i = y * w + 1; x < w - 1; x++, i++) {
+  for (let y = Math.max(1, y0); y <= Math.min(h - 2, y1); y++) {
+    for (let x = Math.max(1, x0), i = y * w + x; x <= Math.min(w - 2, x1); x++, i++) {
       out[i] = (src[i - w - 1] + src[i - w + 1] + src[i + w - 1] + src[i + w + 1] + 2 * (src[i - w] + src[i + w] + src[i - 1] + src[i + 1]) + 4 * src[i]) >> 4;
     }
   }
@@ -457,11 +546,11 @@ function bestLine(ev, w, h, cal, box, before) {
   const [x0, y0, x1, y1] = box.map((v) => v / 2);
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, reach = Math.hypot(x1 - x0, y1 - y0) / 2;
   let best = null;
+  // The ways darts stick out around here; skip any direction far from them all.
+  const ways = [[cx, cy], [x0, y0], [x1, y0], [x0, y1], [x1, y1]].map((p) => cal.outAt([p[0] * 2, p[1] * 2]).u);
   for (let deg = 0; deg < 360; deg += 3) {
     const ux = Math.cos(rad(deg)), uy = Math.sin(rad(deg));
-    // Skip directions no dart in this area could point.
-    const mid = cal.outAt([cx * 2, cy * 2]);
-    if (reach < 60 && ux * mid.u[0] + uy * mid.u[1] < 0.2) continue;
+    if (!ways.some((v) => ux * v[0] + uy * v[1] > 0.72)) continue;
     for (let off = -reach; off <= reach; off += 1) {
       let run = 0, from = 0;
       const ox = cx - uy * off, oy = cy + ux * off;
@@ -484,15 +573,18 @@ function bestLine(ev, w, h, cal, box, before) {
 // Compare the picture before and after. Returns one of
 //   { kind: "none" }                      nothing worth looking at
 //   { kind: "big", share }                a hand, a person, or the camera moved
-//   { kind: "dart", tip, mm, dart, wire, sure, why, tail }
-// before: optional mask of darts already in the board (from dartMask).
-// others: those darts' own readings, [{ tip, tail }].
-// usual: how long these darts normally measure (the `length` of clear readings).
-export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
+//   { kind: "darts", darts, left }        every new dart, the clearest first
+// Each dart is { tip, tail, mm, dart, wire, length, sure, why }.
+// left: mm2 of change none of them explain.
+// options.before: mask of darts already in the board (from dartMask).
+// options.others: those darts' own readings, [{ tip, tail }].
+// options.usual:  how long these darts normally measure.
+// options.max:    how many darts there could be.
+export function findDarts(ref, cur, cal, { before = null, others = [], usual = 0, max = 3 } = {}) {
   const w = ref.width, h = ref.height;
   const area = region(cal);
-  const { d: raw, shade } = difference(ref, cur, area);
-  const d = blur3(raw, w, h);
+  const { d: raw, shade } = difference(ref, cur, cal);
+  const d = blur3(raw, w, h, cal.box);
   const sample = [];
   for (let i = 0; i < d.length; i += 53) if (area[i]) sample.push(d[i]);
   const noise = clamp(median(sample), 1, 15);
@@ -500,28 +592,91 @@ export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
 
   // How dart-like each pixel's change is, 0 to 1.
   const ev = new Float32Array(w * h);
-  const box = [w, h, 0, 0];
   let changed = 0;
-  for (let y = 0, i = 0; y < h; y++) {
-    for (let x = 0; x < w; x++, i++) {
+  for (let y = cal.box[1]; y <= cal.box[3]; y++) {
+    for (let x = cal.box[0], i = y * w + x; x <= cal.box[2]; x++, i++) {
       if (d[i] <= limit * 0.6) continue;
       ev[i] = Math.min(1, (d[i] - limit * 0.6) / limit) * (shade[i] ? 0.45 : 1);
-      if (d[i] > limit && !shade[i]) {
-        changed++;
-        if (x < box[0]) box[0] = x;
-        if (y < box[1]) box[1] = y;
-        if (x > box[2]) box[2] = x;
-        if (y > box[3]) box[3] = y;
-      }
+      if (d[i] > limit && !shade[i]) changed++;
     }
   }
-  const px = cal.pxPerMm;
+  const px = cal.pxPerMm, px2 = px * px;
   const boardArea = Math.PI * (170 * px) ** 2;
-  if (changed > boardArea * 0.22) return { kind: "big", share: changed / boardArea };
-  if (changed < 60 * px * px) return { kind: "none", area: changed };
+  if (changed > boardArea * 0.3) return { kind: "big", share: changed / boardArea };
 
+  const work = { w, h, d, shade, ev, limit, noise, before: before ? before.slice() : new Uint8Array(w * h) };
+  const darts = [];
+  let left = changed;
+  while (darts.length < max && left > 60 * px2) {
+    const hit = oneDart(work, cal, [...others, ...darts], usual);
+    if (!hit) break;
+    const taken = takeOut(work, hit, cal);
+    // What's left of a flight or a shadow isn't a second dart.
+    if (hit.slim < 18 || taken < (darts.length ? 200 : 60) * px2 || (darts.length && (hit.slim < 32 || hit.length < 75))) break;
+    // A stub that barely shows is an edge or a reflection.
+    if (hit.bold < Math.max(limit * 1.5, darts.length ? darts[0].bold * 0.3 : 0) && hit.length < 100) break;
+    left -= taken;
+    hit.area = taken;
+    darts.push(hit);
+  }
+  // Darts explain most of what changed; light and shadows don't. In bad light
+  // there's a lot of other change, so then it has to be dart-shaped end to end.
+  if (1 - left / changed < 0.42) {
+    const real = darts.filter((q) => q.slim >= 62 && q.length > 115 && q.length < 215 && (!usual || Math.abs(q.length - usual) < 35));
+    darts.splice(0, darts.length, ...real);
+  }
+  if (!darts.length) return { kind: "none", area: changed, left: left / px2 };
+  return { kind: "darts", darts, area: changed, left: left / px2 };
+}
+
+// The single-dart version, for tests and simple uses.
+export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
+  const r = findDarts(ref, cur, cal, { before, others, usual, max: 1 });
+  return r.kind === "darts" ? { kind: "dart", ...r.darts[0] } : r;
+}
+
+// Rub a found dart out of the picture, so the next one can be looked for.
+// Returns how much change it accounted for, in px.
+function takeOut({ w, h, d, shade, ev, limit, before }, hit, cal) {
+  const { tip, tail } = hit, px = cal.pxPerMm;
+  const L = Math.hypot(tail[0] - tip[0], tail[1] - tip[1]) || 1;
+  const u = [(tail[0] - tip[0]) / L, (tail[1] - tip[1]) / L];
+  const stretch = Math.max(1, cal.outAt(tip).full / 165 / cal.outAt(tip).perMm);
+  const reach = 30 * px * stretch;
+  let taken = 0;
+  const x0 = clamp(Math.floor(Math.min(tip[0], tail[0]) - reach), 0, w - 1), x1 = clamp(Math.ceil(Math.max(tip[0], tail[0]) + reach), 0, w - 1);
+  const y0 = clamp(Math.floor(Math.min(tip[1], tail[1]) - reach), 0, h - 1), y1 = clamp(Math.ceil(Math.max(tip[1], tail[1]) + reach), 0, h - 1);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const s = (x - tip[0]) * u[0] + (y - tip[1]) * u[1], c = Math.abs(-(x - tip[0]) * u[1] + (y - tip[1]) * u[0]);
+      const wide = s < L * 0.62 ? 6.5 * px : 23 * px * stretch;
+      if (s < -5 * px || s > L + 14 * px || c > wide) continue;
+      const i = y * w + x;
+      if (d[i] > limit && !shade[i]) taken++;
+      ev[i] = 0;
+      d[i] = 0;
+      before[i] = 1;
+    }
+  }
+  return taken;
+}
+
+// The clearest dart in what changed, or null.
+function oneDart({ w, h, d, shade, ev, limit, noise, before }, cal, others, usual) {
+  const px = cal.pxPerMm;
+  const box = [w, h, 0, 0];
+  for (let y = cal.box[1]; y <= cal.box[3]; y++) {
+    for (let x = cal.box[0], i = y * w + x; x <= cal.box[2]; x++, i++) {
+      if (d[i] <= limit || shade[i]) continue;
+      if (x < box[0]) box[0] = x;
+      if (y < box[1]) box[1] = y;
+      if (x > box[2]) box[2] = x;
+      if (y > box[3]) box[3] = y;
+    }
+  }
+  if (box[2] <= box[0]) return null;
   const line = bestLine(ev, w, h, cal, box, before);
-  if (!line) return { kind: "none", area: changed };
+  if (!line) return null;
   let o = line.a, u = line.u;
   const per = cal.outAt(o).perMm;
 
@@ -628,33 +783,24 @@ export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
   }
   const mm = apply(cal.Hinv, tip);
   const { dart, wire } = scoreAt(cal, mm);
-  if (Math.hypot(...mm) > 240) return { kind: "none", area: changed };
+  if (Math.hypot(...mm) > 240) return null;
 
-  // Is it really a dart? Most of the change has to sit along the line, and there
-  // has to be a slim part between the tip and the flight.
-  let along = 0, all = 0, slim = 0;
-  for (let y = Math.max(0, box[1]); y <= box[3]; y += 2) {
-    for (let x = Math.max(0, box[0]); x <= box[2]; x += 2) {
-      const i = y * w + x;
-      if (d[i] <= limit || shade[i] || !area[i]) continue;
-      all++;
-      const s = (x - o[0]) * u[0] + (y - o[1]) * u[1], c = Math.abs(-(x - o[0]) * u[1] + (y - o[1]) * u[0]);
-      if (s > tipS - 6 * px && s < line.len + 25 * px && c < 26 * px) along++;
-    }
-  }
+  // Is it really a dart? There has to be a slim part between tip and flight.
   const at = cal.outAt(tip);
   const mm1 = at.full / 165;
+  let slim = 0;
+  const strength = []; // how strong the change is along the middle
   for (let s = tipS + 4 * mm1; s < tipS + 95 * mm1; s += 1) {
-    let on = 0;
+    let on = 0, top = 0;
     for (let c = -9 * px; c <= 9 * px; c++) {
       const x = Math.round(o[0] + u[0] * s + n[0] * c), y = Math.round(o[1] + u[1] * s + n[1] * c);
       if (x >= 0 && y >= 0 && x < w && y < h && d[y * w + x] > limit) on++;
+      if (Math.abs(c) <= 2 * px && x >= 0 && y >= 0 && x < w && y < h) top = Math.max(top, d[y * w + x]);
     }
-    if (on > 0 && on < 11 * px) slim++;
+    if (on > 0 && on < 11 * px) slim++, strength.push(top);
   }
-  const share = along / Math.max(1, all);
   slim /= mm1;
-  if (share < 0.42 || slim < 18) return { kind: "none", area: changed, ghost: true };
+  const bold = strength.length ? median(strength) : 0;
 
   // Anything that makes the answer doubtful.
   const why = [];
@@ -666,15 +812,38 @@ export function findDart(ref, cur, cal, before = null, others = [], usual = 0) {
   if (dart.seg === 0 && Math.hypot(...mm) < 190) why.push("just outside the doubles");
   if (worked) why.push("tip is hidden, so this is worked out from the dart's length");
   else if (covered) why.push("tip may be behind another dart");
-  return { kind: "dart", tip, mm, dart, wire, length, share, slim, sure: !why.length, why, tail, worked, area: changed };
+  return { tip, tail, mm, dart, wire, length, slim, bold, worked, sure: !why.length, why };
 }
 
-// Everything standing in the board now, compared with the empty board.
+// Everything standing in the board now, compared with the empty board. Only
+// looks at every other row: it's for size and rough position.
 export function dartMask(empty, cur, cal) {
-  const { d, shade } = difference(empty, cur, region(cal));
-  const b = blur3(d, empty.width, empty.height);
-  const m = new Uint8Array(b.length);
+  const { d, shade } = difference(empty, cur, cal, 2);
+  const w = empty.width, m = new Uint8Array(d.length);
   let area = 0;
-  for (let i = 0; i < b.length; i++) if (b[i] > 28 && !shade[i]) (m[i] = 1), area++;
+  for (let y = cal.box[1]; y <= cal.box[3]; y += 2) {
+    for (let x = cal.box[0], i = y * w + x; x <= cal.box[2]; x++, i++) {
+      if (d[i - 1] + 2 * d[i] + d[i + 1] <= 116 || shade[i]) continue;
+      m[i] = m[i + w] = 1;
+      area += 2;
+    }
+  }
   return { mask: m, area };
+}
+
+// How much of a dart's slim part shows up in a mask, 0 to 1: is it still there?
+export function presence(mask, w, cal, { tip, tail }) {
+  const L = Math.hypot(tail[0] - tip[0], tail[1] - tip[1]) || 1;
+  const u = [(tail[0] - tip[0]) / L, (tail[1] - tip[1]) / L];
+  const h = mask.length / w, wide = Math.max(1, Math.round(1.6 * cal.pxPerMm));
+  let on = 0, all = 0;
+  for (let s = L * 0.12; s < L * 0.6; s += 1) {
+    for (let c = -wide; c <= wide; c++) {
+      const x = Math.round(tip[0] + u[0] * s - u[1] * c), y = Math.round(tip[1] + u[1] * s + u[0] * c);
+      if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      all++;
+      if (mask[y * w + x]) on++;
+    }
+  }
+  return all ? on / all : 0;
 }
